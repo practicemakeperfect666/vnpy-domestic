@@ -46,7 +46,7 @@
 
 - **双账户 Web 监控**：实盘 CTP + simnow 模拟盘双账户同时跑，Web 面板合并看，飞书通知分群、每个账户各一个机器人（各占一个端口）。拆分三模块两库——交易核心 vnpy-domestic + 后端独立包 web-backend + 前端独立项目 web-frontend
 - **MonitorWriter 写库层**：queue + 独立线程异步落库，交易主循环零阻塞；埋点只在 RolloverCtaEngine 现有方法末尾追加，不动核心交易逻辑；SQLite + WAL + busy_timeout 处理双进程并发写
-- **monitor.db 监控库（15 张表）**：orders / trades / positions / accounts / account_positions / account_intraday_pnl / daily_pnl / strategy_status / strategy_intraday / logs / system_metrics / klines / trade_rounds / contracts / settlements，除 contracts 外全带 account 字段区分 real / simnow，时间统一北京时间字符串
+- **monitor.db 监控库（16 张表）**：orders / trades / positions / accounts / account_positions / account_intraday_pnl / daily_pnl / strategy_status / api_strategy_latest / strategy_intraday / logs / system_metrics / klines / trade_rounds / contracts / settlements，除 contracts 外全带 account 字段区分 real / simnow，时间统一北京时间字符串
 - **web-backend 后端**：FastAPI + SQLAlchemy 2.0 只读 monitor.db，18 个 REST 接口 + WebSocket `/ws` 每 3 秒全量快照广播；后端不接 CTP、不碰交易进程，交易挂了照样查历史
 - **web-frontend 前端**：Vue3 + Vite + Element Plus + ECharts + lightweight-charts，纯 JS。策略维度首页（策略卡片）→ 策略详情页（净值 / 回撤 / K线 / 合约信息 / 账户持仓），另有 Dashboard / Orders / Logs；白底现代简洁、红涨绿跌（国内期货习惯）
 - **双账户隔离**：两个独立进程（一份代码靠 `CTP_MODE` 切配置），`.vntrader` 按 cwd 隔离，monitor.db 靠 `MONITOR_DB_PATH` 固定绝对路径共享；实盘凭证全走环境变量不落盘、simnow 走 secrets.yaml
@@ -85,7 +85,7 @@ vnpy-domestic 是一个面向国内期货实盘的 vnpy 扩展工具包。它不
 | `FeishuControl` | `feishu_http_control.py` | 飞书 HTTP 回调控制（@机器人 停止/重启，按账户/端口） |
 | `PositionLots` | `position_lots.py` | 持仓批次 FIFO + 平今平昨规则 |
 | `MonitorWriter` | `vnpy_domestic/monitor/writer.py` | 监控库异步写库（queue + 独立线程，交易主循环零阻塞） |
-| `Web Backend` | `web-backend/web_backend/` | FastAPI 只读监控后端（REST + WebSocket） |
+| `Web Backend` | `web_backend/` | FastAPI 只读监控后端（REST + WebSocket，与交易核心同仓库） |
 | `Web Frontend` | `web-frontend/` | Vue3 监控面板（双账户切换 + 策略详情 + K线） |
 
 ---
@@ -95,11 +95,14 @@ vnpy-domestic 是一个面向国内期货实盘的 vnpy 扩展工具包。它不
 | 文档 | 内容 |
 |:--|:--|
 | [docs/Linux部署.md](docs/Linux部署.md) | Ubuntu 服务器部署（systemd、CTP 凭证、防火墙） |
+| [docs/Windows运行.md](docs/Windows运行.md) | Windows 本机：目录/克隆位置、交易+前后端启动、日常运维与排错 |
 | [docs/web监控与部署.md](docs/web监控与部署.md) | Web 面板（web-backend + web-frontend）部署与运维 |
 | [docs/飞书控制机器人.md](docs/飞书控制机器人.md) | 飞书自建应用机器人：创建、双账户、指令、排错 |
 | [docs/monitor-db数据表.md](docs/monitor-db数据表.md) | monitor.db 各表字段与用途 |
 | [docs/盈亏计算与数据流.md](docs/盈亏计算与数据流.md) | 盈亏口径、通知、前后端数据流 |
 | [docs/订单统计口径.md](docs/订单统计口径.md) | 订单状态追踪与活跃挂单统计 |
+| [docs/K线合成器.md](docs/K线合成器.md) | K 线合成、首笔成交量规则、各交易所 tick 规律 |
+| [docs/换月复权表与移仓.md](docs/换月复权表与移仓.md) | 换月表更新（回测仓生成/交易机增量）、移仓换月全流程 |
 
 ---
 
@@ -131,10 +134,8 @@ pip install -e .
 | `fastapi` / `uvicorn` | | 飞书 HTTP 回调服务 + Web 监控后端 |
 | `sqlalchemy` | | 监控库表定义（交易进程埋点 + 后端读库共用） |
 
-> Web 面板的后端是独立包，需要时再装：
-> ```bash
-> pip install -e ../web-backend
-> ```
+> Web 面板后端（`web_backend`）已并入本仓库，`pip install -e .` 会一起装好；
+> 依赖里已包含 `fastapi` / `uvicorn` / `websockets`。
 
 ### 2. 安装 TA-Lib（可选）
 
@@ -274,7 +275,8 @@ feishu_port: 3000                    # 控制端口：实盘 3000 / 模拟盘 30
 - `Encrypt Key`（加密密钥）→ 填 `feishu_encrypt_key`，没开加密可留空
 - `Verification Token`（验证令牌）→ 填 `feishu_verification_token`，必填，否则回调验签失败、challenge 不返回
 
-配置加载优先级：**显式传入参数 > `secrets.yaml` > 类内部默认值**。YAML 搜索路径：当前目录 `.vntrader/` → 包目录 `.vntrader/` → 用户家目录 `.vntrader/`。
+配置加载优先级：**显式传入参数 > 账户目录 `.vntrader/secrets.yaml` > 类内部默认值**。
+**账户隔离**：当前目录存在 `.vntrader` 时只读它，不再回退仓库/家目录；只有当前目录没有 `.vntrader`（脚本/测试）才回退仓库/家目录。
 
 ### cta_strategy_setting.json
 
@@ -587,9 +589,9 @@ run_child()
 ### 本地跑法
 
 ```bash
-# 后端（窗口 A，cd 到 web-backend 目录，cwd 进 sys.path）
+# 后端（窗口 A，在 vnpy-domestic 仓库根目录）
 export MONITOR_DB_PATH="/path/to/monitor.db"
-python -m uvicorn web_backend.main:app --host 127.0.0.1 --port 8000
+python -m web_backend
 
 # 前端（窗口 B）
 cd web-frontend
@@ -612,6 +614,10 @@ python scripts/cleanup_monitor.py --vacuum   # 删完回收空间（需交易进
 ---
 
 ## 项目结构
+
+> **v0.3 起已按职责拆分模块**（`domain` / `pnl` / `execution` / `rollover` / `monitor` /
+> `notify` / `feishu` / `datafeed`），`trader/` 只保留 `MyBarGenerator` 与旧路径兼容壳。
+> 下面这棵树是拆分前的布局；最新结构、依赖方向与移动对照见 [docs/架构.md](docs/架构.md)。
 
 ```
 vnpy-domestic/
@@ -652,7 +658,7 @@ vnpy-domestic/
 │   │   └── core.py                     ← 换月算法纯函数（与回测仓 rollover_core.py 逐字节一致）
 │   ├── monitor/
 │   │   ├── __init__.py                 ← 导出 models + MonitorWriter
-│   │   ├── models.py                   ← monitor.db 15 张表（写侧）
+│   │   ├── models.py                   ← monitor.db 16 张表（写侧）
 │   │   └── writer.py                   ← MonitorWriter 写库（queue + 独立线程）
 │   ├── trader/
 │   │   ├── newbargenerator.py          ← MyBarGenerator + 交易时段模块

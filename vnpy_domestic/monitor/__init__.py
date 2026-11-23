@@ -1,15 +1,15 @@
 """Monitor write-side package: monitor.db schema + async writer.
 
 The trading process imports the SQLAlchemy models and MonitorWriter from
-here. The read-only web backend keeps an IDENTICAL copy of models.py at
-web-backend/web_backend/models.py — change table definitions in BOTH files
-together.
+here. The read-only web backend imports the same models module, so the
+schema is declared once (models.py) and prepared once (migrate.py).
 """
 
 from .models import (
     Account,
     AccountIntradayPnl,
     AccountPosition,
+    ApiStrategyLatest,
     Base,
     Contract,
     DailyPnl,
@@ -30,6 +30,7 @@ __all__ = [
     "Account",
     "AccountIntradayPnl",
     "AccountPosition",
+    "ApiStrategyLatest",
     "Base",
     "Contract",
     "DailyPnl",

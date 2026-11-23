@@ -1,8 +1,8 @@
 """SQLAlchemy models for the monitor database (monitor.db).
 
-Writer side (trading process, via MonitorWriter). The read-only web backend
-keeps an IDENTICAL copy at web-backend/web_backend/models.py — change table
-definitions in BOTH files together.
+This is the ONLY declaration of the monitor.db schema. The trading process
+creates and migrates the tables from it (see migrate.py); the read-only web
+backend imports these very classes and keeps no copy of its own.
 
 All time fields store Beijing-time strings "YYYY-MM-DD HH:MM:SS"; the
 frontend renders them with zero conversion.
@@ -63,6 +63,7 @@ class Position(Base):
     volume: Mapped[float] = mapped_column(Float)
     avg_price: Mapped[float] = mapped_column(Float)
     pnl: Mapped[float] = mapped_column(Float, default=0)
+    pnl_mtm: Mapped[float] = mapped_column(Float, default=0)
     trading_day: Mapped[str] = mapped_column(String(16))
     snapshot_time: Mapped[str] = mapped_column(String(32))
 
@@ -133,6 +134,28 @@ class StrategyStatus(Base):
     status: Mapped[str] = mapped_column(String(16))
     pos: Mapped[float] = mapped_column(Float, default=0)
     pnl: Mapped[float] = mapped_column(Float, default=0)
+    pnl_mtm: Mapped[float] = mapped_column(Float, default=0)
+    parameters: Mapped[dict] = mapped_column(JSON, default=dict)
+    variables: Mapped[dict] = mapped_column(JSON, default=dict)
+    update_time: Mapped[str] = mapped_column(String(32))
+
+
+class ApiStrategyLatest(Base):
+    """物化的『策略最新状态』：每个 (account, strategy) 只有一行。
+
+    只给只读的 web 后端用。strategy_status 仍按 3 秒追加（保留历史），但这张表
+    由写侧 UPSERT 维护，后端直接主键读它，不必每次扫几十万行做 MAX(id) GROUP BY。
+    """
+
+    __tablename__ = "api_strategy_latest"
+
+    account: Mapped[str] = mapped_column(String(16), primary_key=True)
+    strategy: Mapped[str] = mapped_column(String(64), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16))
+    pos: Mapped[float] = mapped_column(Float, default=0)
+    pnl: Mapped[float] = mapped_column(Float, default=0)
+    pnl_mtm: Mapped[float] = mapped_column(Float, default=0)
     parameters: Mapped[dict] = mapped_column(JSON, default=dict)
     variables: Mapped[dict] = mapped_column(JSON, default=dict)
     update_time: Mapped[str] = mapped_column(String(32))

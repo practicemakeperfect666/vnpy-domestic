@@ -1,202 +1,53 @@
-"""
-vnpy-domestic trader.utility
-============================
-vnpy 增强版工具模块，包含：
-  - 交易时段加载/运行时判断（竞价位移、非交易时段过滤）
-  - MyBarGenerator  —— 增强版 BarGenerator
+"""K 线合成：MyBarGenerator（竞价校正 / 时段过滤 / 跨段 volume 增量）。
+
+交易时段的查询（是否在盘中、是否集合竞价、竞价 tick 归属哪根 bar）全部来自
+`domain/sessions.py`；这里只保留 bar 合成本身，避免时段规则出现第二份实现。
+
+历史坑：集合竞价 tick 的时间戳会落在 20:59，直接合成会多出一根错误的 20:59 bar；
+这里把竞价 tick 改写到开盘时刻（21:00）再合成。注意这是**原地修改** TickData 的
+datetime（旧行为，OMS 里缓存的 tick 也会被改），改依赖前先确认没有别处依赖原值。
+
+成交量坑：CTP tick 的 Volume 是**交易日累计值**（21:00 归零重算），不是“这一段”的量。
+子进程每个交易时段都会重启（08:45 / 20:45），重启后第一笔 tick 的累计量可能包含
+上一段（09:00 那笔含整夜夜盘，实测会放大 200~300 倍）。
+
+不落盘、不做跨进程基准：内存里的量也活不过重启，而重启后能拿到的“旧累计量”往往是
+几个小时前的——用它做差反而会把停机期间的成交量全倒进第一根 bar。所以只按位置判断：
+
+- 交易日第一段开盘附近（有夜盘=21:00；无夜盘=09:00 / 09:30）→ 整份累计量就是本段量；
+- 其它情况（09:00 日盘首笔、盘中重启）→ 从 0 起算，宁可少一个竞价量，也不放大。
+
+实测 09:00 集合竞价只占该根 K 线成交量的 0.3%~13%（rb 0.3%、ag 1.7%、m 3.8%、
+jm 5.0%、SR 13.3%），少这一截可以接受。
 """
 
 from __future__ import annotations
-
-import csv
-from datetime import datetime, time, timedelta
-from pathlib import Path
 
 from vnpy.trader.constant import Interval
 from vnpy.trader.object import BarData, TickData
 from vnpy.trader.utility import BarGenerator as _BarGenerator
 
-# ═══════════════════════════════════════════════════════════
-# 第一部分：交易时段管理
-# ═══════════════════════════════════════════════════════════
+from vnpy_domestic.domain.sessions import (
+    extract_product_id,
+    get_auction_session_start,
+    is_auction_time,
+    is_first_session_tick,
+    is_trading_time,
+    reload_trading_times,
+)
 
-_TRADING_SESSIONS: dict[str, list[tuple[time, time]]] = {}
-_SORTED_PIDS: list[str] = []
-
-
-def _parse_time_ranges(ranges_str: str) -> list[tuple[time, time]]:
-    """'09:00-10:15 | 10:30-11:30' → [(time(9,0), time(10,15)), ...]"""
-    if not ranges_str or not ranges_str.strip():
-        return []
-    result: list[tuple[time, time]] = []
-    for part in ranges_str.split("|"):
-        part = part.strip()
-        if not part:
-            continue
-        start_str, end_str = part.split("-")
-        h1, m1 = (int(x) for x in start_str.strip().split(":"))
-        h2, m2 = (int(x) for x in end_str.strip().split(":"))
-        result.append((time(h1, m1), time(h2, m2)))
-    return result
-
-
-def _load_trading_times(csv_path: Path) -> dict[str, list[tuple[time, time]]]:
-    """加载 trading_times.csv，返回 {ProductID: [(start, end), ...]}"""
-    result: dict[str, list[tuple[time, time]]] = {}
-    if not csv_path.exists():
-        return result
-    with open(csv_path, encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            pid: str = row["ProductID"].strip()
-            ranges: list[tuple[time, time]] = []
-            ranges.extend(_parse_time_ranges(row.get("day_trading_hours", "")))
-            ranges.extend(_parse_time_ranges(row.get("night_trading_hours", "")))
-            result[pid] = ranges
-    return result
-
-
-# ── 默认 CSV 搜索路径 ──
-_DEFAULT_CSV_PATHS: list[Path] = [
-    Path.cwd() / ".vntrader" / "trading_times.csv",
-    Path.home() / ".vntrader" / "trading_times.csv",
+__all__ = [
+    "MyBarGenerator",
+    "extract_product_id",
+    "get_auction_session_start",
+    "is_auction_time",
+    "is_trading_time",
+    "reload_trading_times",
 ]
-# 同时支持从 vnpy-domestic 包目录查找
-_pkg_root = Path(__file__).resolve().parent.parent.parent
-_DEFAULT_CSV_PATHS.insert(0, _pkg_root / ".vntrader" / "trading_times.csv")
-
-
-def reload_trading_times(csv_path: Path | None = None) -> bool:
-    """重新加载交易时段数据，返回是否加载成功"""
-    global _TRADING_SESSIONS, _SORTED_PIDS
-
-    if csv_path:
-        paths = [csv_path]
-    else:
-        paths = _DEFAULT_CSV_PATHS
-
-    for p in paths:
-        data = _load_trading_times(p)
-        if data:
-            _TRADING_SESSIONS = data
-            _SORTED_PIDS = sorted(_TRADING_SESSIONS.keys(), key=len, reverse=True)
-            return True
-
-    _TRADING_SESSIONS = {}
-    _SORTED_PIDS = []
-    return False
-
-
-# 模块加载时自动尝试加载
-reload_trading_times()
-
-
-def _extract_product_id(symbol: str) -> str:
-    """从 tick symbol 提取产品代码，如 'AP510'→'AP', 'l_f2501'→'l_f'"""
-    upper: str = symbol.upper()
-    for pid in _SORTED_PIDS:
-        if upper.startswith(pid.upper()):
-            return pid
-    return ""
-
-
-def _time_subtract_minute(t: time) -> time:
-    """time - 1 minute，处理跨小时"""
-    dummy = datetime(2000, 1, 1, t.hour, t.minute) - timedelta(minutes=1)
-    return dummy.time()
-
-
-def _is_session_start(idx: int, ranges: list[tuple[time, time]]) -> bool:
-    """第 idx 段是否为新的交易会话（开盘有集合竞价）
-    两段间隔 > 3h = 新会话（日盘/夜盘交界）；间隔 ≤ 3h = 盘中间歇，无竞价
-    """
-    if idx == 0:
-        return True
-    prev_end = ranges[idx - 1][1]
-    curr_start = ranges[idx][0]
-    prev_m = prev_end.hour * 60 + prev_end.minute
-    curr_m = curr_start.hour * 60 + curr_start.minute
-    gap = (24 * 60 - prev_m) + curr_m if curr_m <= prev_m else curr_m - prev_m
-    return gap > 180
-
-
-def is_trading_time(symbol: str, dt: datetime) -> bool:
-    """判断 tick 时间是否在交易时段内"""
-    pid = _extract_product_id(symbol)
-    if not pid or pid not in _TRADING_SESSIONS:
-        return True
-    ranges = _TRADING_SESSIONS[pid]
-    if not ranges:
-        return True
-    t = dt.time()
-    for start, end in ranges:
-        end_inc = time(end.hour, end.minute, 59, 999999)
-        if start <= end:
-            if start <= t <= end_inc:
-                return True
-        else:
-            if t >= start or t <= end_inc:
-                return True
-    return False
-
-
-def is_auction_time(symbol: str, dt: datetime) -> bool:
-    """判断 tick 是否在开盘前 1 分钟的集合竞价时段内
-    只对每个交易会话的第一个段判断（10:30 小节恢复、13:30 午盘均无竞价）
-    """
-    pid = _extract_product_id(symbol)
-    if not pid or pid not in _TRADING_SESSIONS:
-        return False
-    ranges = _TRADING_SESSIONS[pid]
-    if not ranges:
-        return False
-    t = dt.time()
-    for i, (start, _) in enumerate(ranges):
-        if not _is_session_start(i, ranges):
-            continue
-        auction_start = _time_subtract_minute(start)
-        if auction_start <= start:
-            if auction_start <= t < start:
-                return True
-        else:
-            if t >= auction_start or t < start:
-                return True
-    return False
-
-
-def get_auction_session_start(symbol: str, dt: datetime) -> datetime | None:
-    """返回竞价 tick 对应的开盘时间（秒=0，微秒=0）"""
-    pid = _extract_product_id(symbol)
-    if not pid or pid not in _TRADING_SESSIONS:
-        return None
-    ranges = _TRADING_SESSIONS[pid]
-    if not ranges:
-        return None
-    t = dt.time()
-    for i, (start, _) in enumerate(ranges):
-        if not _is_session_start(i, ranges):
-            continue
-        auction_start = _time_subtract_minute(start)
-        if auction_start <= start:
-            if auction_start <= t < start:
-                return dt.replace(
-                    hour=start.hour, minute=start.minute, second=0, microsecond=0
-                )
-        else:
-            if t >= auction_start or t < start:
-                return dt.replace(
-                    hour=start.hour, minute=start.minute, second=0, microsecond=0
-                )
-    return None
-
-
-# ═══════════════════════════════════════════════════════════
-# 第二部分：增强版 BarGenerator
-# ═══════════════════════════════════════════════════════════
 
 
 class MyBarGenerator(_BarGenerator):
-    """增强版 BarGenerator：竞价处理 + 交易时段过滤 + 跨段 volume 正确计算"""
+    """增强版 BarGenerator：竞价处理 + 交易时段过滤 + 跨段 volume 正确计算。"""
 
     def __init__(
         self,
@@ -210,12 +61,10 @@ class MyBarGenerator(_BarGenerator):
     ):
         super().__init__(on_bar, window, on_window_bar, interval, daily_end)
         self.enable_trading_filter: bool = enable_trading_filter
-        self.kline_writer = (
-            kline_writer  # optional callback(BarData) for Kline persistence
-        )
+        self.kline_writer = kline_writer      # optional callback(BarData) for Kline 落库
 
     def update_tick(self, tick: TickData) -> None:
-        """重写 update_tick"""
+        """重写 update_tick：先做时段过滤/竞价校正，再合成 1 分钟 bar。"""
         new_minute: bool = False
 
         if not tick.last_price:
@@ -225,10 +74,7 @@ class MyBarGenerator(_BarGenerator):
             new_dt = get_auction_session_start(tick.symbol, tick.datetime)
             if new_dt:
                 tick.datetime = new_dt
-
-        elif self.enable_trading_filter and not is_trading_time(
-            tick.symbol, tick.datetime
-        ):
+        elif self.enable_trading_filter and not is_trading_time(tick.symbol, tick.datetime):
             return
 
         if not self.bar:
@@ -267,6 +113,7 @@ class MyBarGenerator(_BarGenerator):
             self.bar.open_interest = tick.open_interest
             self.bar.datetime = tick.datetime
 
+        # 跨交易段 volume 会重置：检测到回退就把 last_tick 丢掉，下一根按“首 tick”算
         if self.last_tick and self.bar:
             if tick.volume < self.last_tick.volume:
                 self.last_tick = None
@@ -276,7 +123,23 @@ class MyBarGenerator(_BarGenerator):
                 self.bar.volume += max(tick.volume - self.last_tick.volume, 0)
                 self.bar.turnover += max(tick.turnover - self.last_tick.turnover, 0)
             else:
-                self.bar.volume += tick.volume
-                self.bar.turnover += tick.turnover
+                delta_volume, delta_turnover = self._first_tick_delta(tick)
+                self.bar.volume += delta_volume
+                self.bar.turnover += delta_turnover
 
         self.last_tick = tick
+
+    def _first_tick_delta(self, tick: TickData) -> tuple[float, float]:
+        """进程重启后第一笔 tick 的成交量增量（不是整份累计量）。
+
+        09:00 第一笔 tick 的 Volume 是「夜盘 + 日盘」的累计值（tick_data 实测：
+        ag2702 夜盘收在 611，09:00 首笔 613）。直接记到 09:00 那根 K 线上会把
+        整夜成交量算进去（实盘库实测放大 200~300 倍）。
+
+        只有“交易日第一段开盘”附近才认整份累计量（21:00 / 无夜盘品种的 09:00、
+        09:30）：此时累计量从 0 起算，就是本段量。其余（09:00 日盘首笔、盘中重启）
+        从 0 起算——少一个竞价量，好过把几小时的量倒进一根 bar。
+        """
+        if is_first_session_tick(tick.symbol, tick.datetime):
+            return tick.volume, tick.turnover
+        return 0.0, 0.0

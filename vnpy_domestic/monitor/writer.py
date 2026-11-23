@@ -10,18 +10,38 @@ import logging
 import os
 import queue
 import threading
+import time
+from dataclasses import dataclass
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, func, select, update
 from sqlalchemy.orm import sessionmaker
 
-from .models import Base
+from .migrate import prepare
+from .models import Position
 
 logger = logging.getLogger("monitor_writer")
 
 
+@dataclass
+class PositionLive:
+    """每 3 秒只更新最新一条持仓快照，不新增历史行。"""
+    account: str
+    strategy: str
+    vt_symbol: str
+    direction: str
+    volume: float
+    avg_price: float
+    pnl: float
+    pnl_mtm: float
+    trading_day: str
+    snapshot_time: str
+
+
 class MonitorWriter:
     def __init__(self, db_path: str) -> None:
-        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        parent = os.path.dirname(db_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         self.engine = create_engine(
             f"sqlite:///{db_path}",
             connect_args={"check_same_thread": False},
@@ -29,64 +49,13 @@ class MonitorWriter:
         with self.engine.connect() as conn:
             conn.exec_driver_sql("PRAGMA journal_mode=WAL")
             conn.exec_driver_sql("PRAGMA busy_timeout=5000")
-        Base.metadata.create_all(self.engine)
-        self._migrate()
+        prepare(self.engine)
 
         self._queue: queue.Queue = queue.Queue()
         self._stop = threading.Event()
+        self._closed = False
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
-
-    def _migrate(self) -> None:
-        """Migrate existing tables (create_all does not alter existing): add
-        queue/cancel delay cols, drop legacy delay_ms. The legacy delay_ms is
-        NOT NULL in old schemas; once the model stops writing it, every INSERT
-        fails the NOT NULL constraint, so it must be dropped."""
-        with self.engine.begin() as conn:
-            cols = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(orders)")}
-            for col in ("queue_delay_ms", "cancel_delay_ms"):
-                if col not in cols:
-                    conn.exec_driver_sql(
-                        f"ALTER TABLE orders ADD COLUMN {col} FLOAT DEFAULT 0"
-                    )
-            if "delay_ms" in cols:
-                conn.exec_driver_sql("ALTER TABLE orders DROP COLUMN delay_ms")
-
-            tcols = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(trades)")}
-            if "delay_ms" in tcols:
-                conn.exec_driver_sql("ALTER TABLE trades DROP COLUMN delay_ms")
-
-            # 锁仓已移除：strategy_status 不再写 long_pos/short_pos。老库里这两列
-            # 是 NOT NULL 且无默认值，不删掉的话新代码的 INSERT 会整条失败。
-            scols = {
-                r[1]
-                for r in conn.exec_driver_sql("PRAGMA table_info(strategy_status)")
-            }
-            for col in ("long_pos", "short_pos"):
-                if col in scols:
-                    conn.exec_driver_sql(
-                        f"ALTER TABLE strategy_status DROP COLUMN {col}"
-                    )
-
-            # settlements 增加 account（老库没有；新库由 create_all 直接建好）
-            stcols = {
-                r[1]
-                for r in conn.exec_driver_sql("PRAGMA table_info(settlements)")
-            }
-            if stcols and "account" not in stcols:
-                conn.exec_driver_sql(
-                    "ALTER TABLE settlements "
-                    "ADD COLUMN account VARCHAR(16) DEFAULT ''"
-                )
-
-            # contracts 增加 margin_rate（openctp 保证金率；老库没有）
-            ccols = {
-                r[1] for r in conn.exec_driver_sql("PRAGMA table_info(contracts)")
-            }
-            if ccols and "margin_rate" not in ccols:
-                conn.exec_driver_sql(
-                    "ALTER TABLE contracts ADD COLUMN margin_rate FLOAT DEFAULT 0"
-                )
 
     def write(self, obj) -> None:
         """Enqueue a model instance; never blocks the caller."""
@@ -100,6 +69,10 @@ class MonitorWriter:
         inserting a duplicate.
         """
         self._queue.put((obj, True))
+
+    def write_position_live(self, **kwargs) -> None:
+        """3 秒更新最新持仓行的 pnl/pnl_mtm，不新增历史行。"""
+        self._queue.put((PositionLive(**kwargs), False))
 
     def _loop(self) -> None:
         session_factory = sessionmaker(bind=self.engine)
@@ -119,7 +92,45 @@ class MonitorWriter:
                         break
                 try:
                     for obj, upsert in batch:
-                        if upsert:
+                        if isinstance(obj, PositionLive):
+                            latest_id = (
+                                select(func.max(Position.id))
+                                .where(
+                                    Position.account == obj.account,
+                                    Position.strategy == obj.strategy,
+                                    Position.vt_symbol == obj.vt_symbol,
+                                )
+                                .scalar_subquery()
+                            )
+                            result = session.execute(
+                                update(Position)
+                                .where(Position.id == latest_id)
+                                .values(
+                                    direction=obj.direction,
+                                    volume=obj.volume,
+                                    avg_price=obj.avg_price,
+                                    pnl=obj.pnl,
+                                    pnl_mtm=obj.pnl_mtm,
+                                    trading_day=obj.trading_day,
+                                    snapshot_time=obj.snapshot_time,
+                                )
+                            )
+                            if result.rowcount == 0:
+                                session.add(
+                                    Position(
+                                        account=obj.account,
+                                        strategy=obj.strategy,
+                                        vt_symbol=obj.vt_symbol,
+                                        direction=obj.direction,
+                                        volume=obj.volume,
+                                        avg_price=obj.avg_price,
+                                        pnl=obj.pnl,
+                                        pnl_mtm=obj.pnl_mtm,
+                                        trading_day=obj.trading_day,
+                                        snapshot_time=obj.snapshot_time,
+                                    )
+                                )
+                        elif upsert:
                             session.merge(obj)
                         else:
                             session.add(obj)
@@ -128,7 +139,17 @@ class MonitorWriter:
                     session.rollback()
                     logger.error("monitor write failed: %s", exc)
 
-    def close(self) -> None:
+    def close(self, timeout: float = 10.0) -> None:
+        """退出前把队列里的行尽量写完，再关引擎（最多等 timeout 秒）。"""
+        if self._closed:
+            return
+        self._closed = True
         self._stop.set()
-        self._thread.join(timeout=5)
-        self.engine.dispose()
+        deadline = time.time() + timeout
+        while not self._queue.empty() and time.time() < deadline:
+            time.sleep(0.05)
+        self._thread.join(timeout=max(1.0, deadline - time.time()))
+        if not self._thread.is_alive():
+            self.engine.dispose()
+        else:
+            logger.error("monitor writer 未在 %.0fs 内退出，跳过 dispose", timeout)

@@ -6,7 +6,7 @@
 ② 实盘机：计划任务每天 17:30 自己跑一遍，本地表即时生效（引擎按 mtime 热加载）
 
 两者都是**增量追加**：只在 `data_through` 之后追加新换月点，历史 segments
-一个字节都不改，anchor 保持 2026-09-01。所以无论哪边先跑、跑几次，
+一个字节都不改，统一后复权（首段=1.0）。所以无论哪边先跑、跑几次，
 得到的表都指向同一条主力/复权序列。
 
 多进程并发安全
@@ -14,7 +14,7 @@
 · 文件锁：同一时刻只允许一个更新进程（实盘机 + 模拟盘机都有计划任务时也只跑一个）
 · 原子替换 `os.replace`：两个交易进程正在读也不会读到半个文件
 · 只追加 + 每次重新读盘：重复跑、交叉跑都不会丢数据
-· 写盘前 `RolloverTable(payload)` 自校验；anchor 变了直接拒绝
+· 写盘前 `RolloverTable(payload)` 自校验；首段因子不是 1.0 直接拒绝
 
 为什么可行
 ----------
@@ -27,8 +27,8 @@
 
 为什么是"增量追加"而不是"全量重算"
 --------------------------------
-表的 factor 是相对 anchor（2026-09-01）归一化的，**历史段一旦重算就会漂移**，
-而实盘持仓浮盈、回测净值都基于它。所以：
+表的 factor 是**统一后复权**（每个品种首段 = 1.0，之后逐段累乘），
+**历史段一旦重算就会漂移**，而实盘持仓浮盈、回测净值都基于它。所以：
   · 历史 segments 一律原样保留
   · 只从 data_through 之后追加新换月点
   · factor = 上一段 factor × (旧合约收盘 / 新合约收盘)，取换月前一个交易日
@@ -85,7 +85,6 @@ def default_table() -> Path:
 
 
 LIVE_TABLE = default_table()
-EXPECTED_ANCHOR = ""          # 空字符串 = 默认不校验 anchor，原样继承表里的值
 EXCHANGES = ("SHFE", "CZCE", "CFFEX", "INE", "GFEX")
 LEAD = 4
 COOLDOWN = 4
@@ -195,10 +194,12 @@ def listed_months(segments: list) -> list[str]:
 def latest_trading_day() -> date | None:
     """用 akshare 探一下「最新交易日」：拿一个必然活跃的合约的最后一根日线。
 
-    只调 1 次网络，用来判断 --skip-fresh 要不要跳过。
+    逐个探测（通常第 1 个就命中），用来判断 --skip-fresh 要不要跳过。
     不能用 date.today()：周末/节假日今天没有行情，表永远追不上"今天"。
     """
-    for sym in ("rb2701", "rb2705", "rb0"):
+    year = datetime.now().year % 100
+    probes = [f"rb{y}{m:02d}" for y in (year, year + 1) for m in (1, 5, 9, 10)]
+    for sym in (*probes, "rb0"):
         try:
             df = ak.futures_zh_daily_sina(symbol=sym)
         except Exception:
@@ -213,20 +214,42 @@ def latest_trading_day() -> date | None:
 
 
 def trading_products(repo: Path) -> list[str]:
-    """从 cta_strategy_setting.json 里读出「实际在交易的品种」。
+    """从各账户的 cta_strategy_setting.json 里读「实际在交易的品种」。
 
-    vt_symbol 形如 `IC2612.CFFEX` / `SM2701.CZCE`，去掉交易所后缀再取字母前缀。
-    找不到配置就返回空列表（调用方回退到全表品种）。
+    依次看：当前目录（账户目录）/ 仓库根 / 用户家目录，以及同项目下
+    兄弟账户目录（`*/.vntrader/cta_strategy_setting.json`），**取并集**。
+    实盘和模拟盘各有一份配置，而复权表是全账户共享的；只看仓库那份会漏掉
+    另一个账户正在交易的品种（比如模拟盘跑 10 个 Donchian，仓库里却只有 5 个 DualMa）。
+
+    vt_symbol 形如 `IC2612.CFFEX` / `SM2701.CZCE`，取字母前缀作为品种代码。
+    找不到任何配置就返回空列表（调用方回退到全表品种）。
     """
-    for cand in (repo / ".vntrader" / "cta_strategy_setting.json",
-                 Path.cwd() / ".vntrader" / "cta_strategy_setting.json"):
+    products: set[str] = set()
+    sources: list[str] = []
+
+    candidates = [
+        Path.cwd() / ".vntrader" / "cta_strategy_setting.json",
+        repo / ".vntrader" / "cta_strategy_setting.json",
+        Path.home() / ".vntrader" / "cta_strategy_setting.json",
+    ]
+    # 实盘/模拟盘是同一个项目下的兄弟目录；只更新自己账户的品种会漏另一个账户。
+    candidates.extend(
+        sorted(repo.parent.glob("*/.vntrader/cta_strategy_setting.json"))
+    )
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
         if not cand.exists():
             continue
         try:
             cfg = json.loads(cand.read_text(encoding="utf-8"))
         except Exception:
             continue
-        products: set[str] = set()
+
+        before = len(products)
         for inst in (cfg.values() if isinstance(cfg, dict) else []):
             if not isinstance(inst, dict):
                 continue
@@ -239,10 +262,13 @@ def trading_products(repo: Path) -> list[str]:
                     break
             if head:
                 products.add(head.upper())
-        if products:
-            print(f"交易品种（来自 {cand.name}）：{'、'.join(sorted(products))}")
-            return sorted(products)
-    return []
+        if len(products) > before:
+            sources.append(str(cand))
+
+    if products:
+        print(f"交易品种（{len(products)} 个，来自 {'、'.join(sources)}）："
+              f"{'、'.join(sorted(products))}")
+    return sorted(products)
 
 
 # ────────────────────────── 主力判定（带种子）──────────────────────────
@@ -306,8 +332,6 @@ def main() -> int:
     ap.add_argument("--skip-fresh", action="store_true",
                     help="表已经更新到今天就直接退出（每日定时任务用）")
     ap.add_argument("--no-lock", action="store_true", help="跳过单实例锁（手动调试用）")
-    ap.add_argument("--expected-anchor", default="",
-                    help="留空=不校验 anchor（默认）。填日期则要求表里 anchor 必须等于它")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -320,19 +344,13 @@ def main() -> int:
 
     path = Path(args.table)
     payload = json.loads(path.read_text(encoding="utf-8"))
-    anchor = payload["anchor"]
-    # 默认**不校验也不改** anchor：原样继承表里的值。
-    # 只在显式给了 --expected-anchor 时才拦。
-    if args.expected_anchor and anchor != args.expected_anchor:
-        print(f"❌ anchor={anchor}，期望 {args.expected_anchor}；拒绝更新", file=sys.stderr)
-        return 4
     old_through = date.fromisoformat(payload["data_through"])
-    old_anchor = payload["anchor"]
-    # 写盘前的「全量保护」基准：品种集合 + 每个品种的原始段（浅拷贝足够，段是 list）
+    # 写盘前的「全量保护」基准：品种集合 + 每个品种的原始段
     old_snapshot = {p: [list(s) for s in item["segments"]]
                     for p, item in payload["products"].items()}
     print(f"表: {path}")
-    print(f"anchor={anchor}  data_through={old_through}  generated_at={payload.get('generated_at')}")
+    print(f"口径=后复权（首段=1.0）  data_through={old_through}  "
+          f"generated_at={payload.get('generated_at')}")
 
     # 每日定时任务的快速短路：表已经到最新交易日就不用再拉一遍网络。
     # 不能用 date.today() —— 周末/节假日今天没有行情，表永远追不上"今天"。
@@ -363,7 +381,7 @@ def main() -> int:
     end = date.today()
     print(f"取数窗口: {start} ~ {end}（过去 {args.lookback} 天）\n")
 
-    cache: dict[str, dict] = {}
+    cache: dict[tuple[str, date], dict] = {}
     data_days: list[date] = []          # 每个品种「数据覆盖到的最后一天」
     changed, skipped, failed = [], [], []
 
@@ -375,14 +393,25 @@ def main() -> int:
         exchange = item["exchange"]
         segments = item["segments"]
         last_day, last_contract, last_factor = segments[-1]
+        # 每品种自己的覆盖日期：上次因缺收盘价/取数失败被跳过时，不跟着全局
+        # data_through 前进，下一次仍从它自己的旧日期往前扩窗口，避免漏换月点。
+        product_through = date.fromisoformat(
+            item.get("data_through") or old_through.isoformat()
+        )
+        product_start = start
+        if product_through < start:
+            product_start = product_through - timedelta(days=args.lookback)
 
         try:
             if exchange == "DCE":
-                daily = fetch_dce_product(product, listed_months(segments), start)
+                daily = fetch_dce_product(
+                    product, listed_months(segments), product_start
+                )
             else:
-                if exchange not in cache:
-                    cache[exchange] = fetch_exchange(exchange, start, end)
-                daily = {c: s for c, s in cache[exchange].items()
+                cache_key = (exchange, product_start)
+                if cache_key not in cache:
+                    cache[cache_key] = fetch_exchange(exchange, product_start, end)
+                daily = {c: s for c, s in cache[cache_key].items()
                          if c.startswith(product.lower()) or c.startswith(product.upper())}
         except Exception as exc:
             failed.append(f"{product}({type(exc).__name__}: {exc})")
@@ -393,10 +422,9 @@ def main() -> int:
             continue
 
         days = sorted({d for series in daily.values() for d in series})
-        # 窗口只有 12 天，通常不含「最后一次换月日」，所以种子直接取窗口第一天 +
-        # 表里的当前合约；extend_main 从第一天起重新累积 4 天防抖，结果与全窗口一致
-        # （每天跑一次，切换当天窗口刚好包含完整 4 天领先）。
-        seed_day = days[0]
+        # 种子日取 max(窗口首日, 表末段)：品种落后时窗口会提前，不能从早于
+        # 表末段的日子重新跑防抖，否则起点对不上会整品种跳过。
+        seed_day = max(days[0], date.fromisoformat(last_day))
         main_by_day = extend_main(daily, days, product, last_contract, seed_day)
         if main_by_day.get(seed_day) != last_contract:
             skipped.append(f"{product}(起点对不上：窗口首日 {seed_day} 表说 {last_contract}，"
@@ -405,6 +433,7 @@ def main() -> int:
             continue
 
         new_segments = []
+        ok = True
         factor = last_factor
         prev_c, prev_d = last_contract, date.fromisoformat(last_day)
         for day in days:
@@ -419,12 +448,17 @@ def main() -> int:
                 if old_row is None or new_row is None:
                     skipped.append(f"{product}({day} 换月 {prev_c}->{contract} 缺收盘价)")
                     new_segments = []
+                    ok = False
                     break
                 factor *= old_row.close / new_row.close
                 new_segments.append([day.isoformat(), contract, round(factor, 10)])
             prev_c, prev_d = contract, day
 
+        if not ok:
+            # 本品种这次没处理完：不推进它的 data_through，也不参与全局日期
+            continue
         newest = max(days)
+        item["data_through"] = newest.isoformat()
         data_days.append(newest)                 # 数据实际覆盖到哪天
         if new_segments:
             item["segments"].extend(new_segments)
@@ -465,8 +499,10 @@ def main() -> int:
 
     # ── 全量保护：绝不写出一张比原来「少」的表 ──────────────────
     problems: list[str] = []
-    if payload["anchor"] != old_anchor:
-        problems.append(f"anchor 被改了：{old_anchor} -> {payload['anchor']}")
+    for product, item in payload["products"].items():
+        segs = item["segments"]
+        if segs and abs(float(segs[0][2]) - 1.0) > 1e-9:
+            problems.append(f"{product}: 后复权首段因子不是 1.0（{segs[0][2]}）")
     lost = sorted(set(old_snapshot) - set(payload["products"]))
     if lost:
         problems.append(f"品种丢失 {len(lost)} 个：{lost[:8]}")
@@ -485,7 +521,7 @@ def main() -> int:
             print(f"   · {p}", file=sys.stderr)
         return 5
     print(f"全量保护：品种 {len(old_snapshot)} 个全部保留，"
-          f"历史段逐字节一致，anchor 未变（{old_anchor}）")
+          f"历史段逐字节一致，首段=1.0（后复权）")
 
     print(f"\ndata_through: {old_through} -> {payload['data_through']}")
     if args.dry_run:

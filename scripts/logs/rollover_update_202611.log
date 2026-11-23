@@ -21,3 +21,181 @@ dry-run，未写文件
 结果: rc=0 state=dryrun data_through 2026-11-11 -> 2026-11-11 anchor=2026-09-01 品种=84 新增=0
 [2026-11-15 17:59:11] 结束
 
+
+======================================================================
+[2026-11-16 17:41:59] 换月复权表自动更新开始
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+anchor=2026-09-01  data_through=2026-11-11  generated_at=2026-11-11T23:14:03+08:00
+表 2026-11-11 落后于最新交易日 2026-11-16，开始更新
+交易品种（来自 cta_strategy_setting.json）：M、RB、SR、TA、V
+本次更新 5 个品种
+
+取数窗口: 2026-11-04 ~ 2026-11-16（过去 12 天）
+
+M    DCE    段 66->66   末段 m2701      数据到 2026-11-16
+RB   SHFE   段 73->73   末段 rb2701     数据到 2026-11-16
+SR   CZCE   段 62->62   末段 SR2701     数据到 2026-11-16
+TA   CZCE   段 78->78   末段 TA2701     数据到 2026-11-16
+V    DCE    段 78->78   末段 v2701      数据到 2026-11-16
+全量保护：品种 84 个全部保留，历史段逐字节一致，anchor 未变（2026-09-01）
+
+data_through: 2026-11-11 -> 2026-11-16
+已写入 C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json（412.2 KB）
+结果: rc=0 state=updated data_through 2026-11-11 -> 2026-11-16 anchor=2026-09-01 品种=84 新增=0
+[2026-11-16 17:42:15] 结束
+
+[NotificationManager] 飞书发送失败：{'code': 19001, 'data': {}, 'msg': 'param invalid: incoming webhook access token invalid'}
+
+======================================================================
+[2026-11-16 17:45:33] 换月复权表自动更新开始
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+anchor=2026-09-01  data_through=2026-11-16  generated_at=2026-11-16T17:42:15+08:00
+交易品种（15 个，来自 C:\Users\29523\Desktop\vnpy\模拟盘simnow\.vntrader\cta_strategy_setting.json、C:\Users\29523\Desktop\vnpy\vnpy-domestic\.vntrader\cta_strategy_setting.json）：A、AG、AU、IC、IM、JM、M、PL、RB、SM、SN、SR、TA、TL、V
+本次更新 15 个品种
+
+取数窗口: 2026-11-04 ~ 2026-11-16（过去 12 天）
+
+A    DCE    段 73->73   末段 a2701      数据到 2026-11-16
+AG   SHFE   段 55->55   末段 ag2702     数据到 2026-11-16
+AU   SHFE   段 71->71   末段 au2612     数据到 2026-11-16
+IC   CFFEX  段 102->102  末段 IC2612     数据到 2026-11-16
+IM   CFFEX  段 23->23   末段 IM2612     数据到 2026-11-16
+JM   DCE    段 50->50   末段 jm2701     数据到 2026-11-16
+M    DCE    段 66->66   末段 m2701      数据到 2026-11-16
+PL   CZCE   段 10->10   末段 PL2701     数据到 2026-11-16
+RB   SHFE   段 73->73   末段 rb2701     数据到 2026-11-16
+SM   CZCE   段 56->56   末段 SM2701     数据到 2026-11-16
+SN   SHFE   段 81->81   末段 sn2612     数据到 2026-11-16
+SR   CZCE   段 62->62   末段 SR2701     数据到 2026-11-16
+TA   CZCE   段 78->78   末段 TA2701     数据到 2026-11-16
+TL   CFFEX  段 15->15   末段 TL2612     数据到 2026-11-16
+V    DCE    段 78->78   末段 v2701      数据到 2026-11-16
+全量保护：品种 84 个全部保留，历史段逐字节一致，anchor 未变（2026-09-01）
+
+data_through: 2026-11-16 -> 2026-11-16
+已写入 C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json（412.2 KB）
+结果: rc=0 state=nochange data_through 2026-11-16 -> 2026-11-16 anchor=2026-09-01 品种=84 新增=0
+[2026-11-16 17:45:58] 结束
+
+[NotificationManager] 飞书消息发送成功
+
+======================================================================
+[2026-11-16 19:58:41] 换月复权表自动更新开始
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+anchor=2026-09-01  data_through=2026-11-16  generated_at=2026-11-16T17:45:58+08:00
+交易品种（15 个，来自 C:\Users\29523\Desktop\vnpy\模拟盘simnow\.vntrader\cta_strategy_setting.json、C:\Users\29523\Desktop\vnpy\vnpy-domestic\.vntrader\cta_strategy_setting.json）：A、AG、AU、IC、IM、JM、M、PL、RB、SM、SN、SR、TA、TL、V
+本次更新 15 个品种
+
+取数窗口: 2026-11-04 ~ 2026-11-16（过去 12 天）
+
+A    DCE    段 73->73   末段 a2701      数据到 2026-11-16
+AG   SHFE   段 55->55   末段 ag2702     数据到 2026-11-16
+AU   SHFE   段 71->71   末段 au2612     数据到 2026-11-16
+IC   CFFEX  段 102->102  末段 IC2612     数据到 2026-11-16
+IM   CFFEX  段 23->23   末段 IM2612     数据到 2026-11-16
+JM   DCE    段 50->50   末段 jm2701     数据到 2026-11-16
+M    DCE    段 66->66   末段 m2701      数据到 2026-11-16
+PL   CZCE   段 10->10   末段 PL2701     数据到 2026-11-16
+RB   SHFE   段 73->73   末段 rb2701     数据到 2026-11-16
+SM   CZCE   段 56->56   末段 SM2701     数据到 2026-11-16
+SN   SHFE   段 81->81   末段 sn2612     数据到 2026-11-16
+SR   CZCE   段 62->62   末段 SR2701     数据到 2026-11-16
+TA   CZCE   段 78->78   末段 TA2701     数据到 2026-11-16
+TL   CFFEX  段 15->15   末段 TL2612     数据到 2026-11-16
+V    DCE    段 78->78   末段 v2701      数据到 2026-11-16
+全量保护：品种 84 个全部保留，历史段逐字节一致，anchor 未变（2026-09-01）
+
+data_through: 2026-11-16 -> 2026-11-16
+已写入 C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json（412.2 KB）
+结果: rc=0 state=nochange data_through 2026-11-16 -> 2026-11-16 anchor=2026-09-01 品种=84 新增=0
+[2026-11-16 20:00:42] 结束
+
+[NotificationManager] 飞书消息发送成功
+
+======================================================================
+[2026-11-17 19:29:50] 换月复权表自动更新开始
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+口径=后复权（首段=1.0）  data_through=2026-11-16  generated_at=2026-11-17T00:33:14+08:00
+交易品种（15 个，来自 C:\Users\29523\Desktop\vnpy\模拟盘simnow\.vntrader\cta_strategy_setting.json、C:\Users\29523\Desktop\vnpy\vnpy-domestic\.vntrader\cta_strategy_setting.json）：A、AG、AU、IC、IM、JM、M、PL、RB、SM、SN、SR、TA、TL、V
+本次更新 15 个品种
+
+取数窗口: 2026-11-05 ~ 2026-11-17（过去 12 天）
+
+第1次链接失败, 最多尝试 20 次
+第2次链接失败, 最多尝试 20 次
+第3次链接失败, 最多尝试 20 次
+第4次链接失败, 最多尝试 20 次
+AG   SHFE   段 55->55   末段 ag2702     数据到 2026-11-17
+AU   SHFE   段 71->71   末段 au2612     数据到 2026-11-17
+
+======================================================================
+[2026-11-18 17:30:10] 换月复权表自动更新开始
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+口径=后复权（首段=1.0）  data_through=2026-11-16  generated_at=2026-11-17T00:33:14+08:00
+交易品种（12 个，来自 C:\Users\29523\Desktop\vnpy\模拟盘simnow\.vntrader\cta_strategy_setting.json、C:\Users\29523\Desktop\vnpy\vnpy-domestic\.vntrader\cta_strategy_setting.json、C:\Users\29523\Desktop\vnpy\实盘\.vntrader\cta_strategy_setting.json）：A、AG、AU、C、IC、IM、JM、M、PL、SM、SN、TL
+本次更新 12 个品种
+
+取数窗口: 2026-11-06 ~ 2026-11-18（过去 12 天）
+
+A    DCE    段 73->73   末段 a2701      数据到 2026-11-18
+AG   SHFE   段 55->55   末段 ag2702     数据到 2026-11-18
+AU   SHFE   段 71->71   末段 au2612     数据到 2026-11-18
+C    DCE    段 71->71   末段 c2701      数据到 2026-11-18
+IC   CFFEX  段 102->102  末段 IC2612     数据到 2026-11-18
+IM   CFFEX  段 23->23   末段 IM2612     数据到 2026-11-18
+JM   DCE    段 50->50   末段 jm2701     数据到 2026-11-18
+M    DCE    段 66->66   末段 m2701      数据到 2026-11-18
+PL   CZCE   段 10->10   末段 PL2701     数据到 2026-11-18
+SM   CZCE   段 56->56   末段 SM2701     数据到 2026-11-18
+SN   SHFE   段 81->81   末段 sn2612     数据到 2026-11-18
+TL   CFFEX  段 15->15   末段 TL2612     数据到 2026-11-18
+全量保护：品种 84 个全部保留，历史段逐字节一致，首段=1.0（后复权）
+
+data_through: 2026-11-16 -> 2026-11-18
+已写入 C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json（422.5 KB）
+结果: rc=0 state=updated data_through 2026-11-16 -> 2026-11-18 品种=84 新增=0
+[2026-11-18 17:33:38] 结束
+
+[NotificationManager] 飞书消息发送成功
+
+======================================================================
+[2026-11-19 17:30:45] 换月复权表自动更新开始
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+口径=后复权（首段=1.0）  data_through=2026-11-18  generated_at=2026-11-18T17:33:38+08:00
+交易品种（12 个，来自 C:\Users\29523\Desktop\vnpy\模拟盘simnow\.vntrader\cta_strategy_setting.json、C:\Users\29523\Desktop\vnpy\vnpy-domestic\.vntrader\cta_strategy_setting.json、C:\Users\29523\Desktop\vnpy\实盘\.vntrader\cta_strategy_setting.json）：A、AG、AU、C、IC、IM、JM、M、PL、SM、SN、TL
+本次更新 12 个品种
+
+取数窗口: 2026-11-07 ~ 2026-11-19（过去 12 天）
+
+A    DCE    段 73->73   末段 a2701      数据到 2026-11-19
+AG   SHFE   段 55->55   末段 ag2702     数据到 2026-11-19
+AU   SHFE   段 72->72   末段 au2702     数据到 2026-11-19  ← 追加 1
+C    DCE    段 71->71   末段 c2701      数据到 2026-11-19
+
+======================================================================
+[2026-11-23 22:25:40] 换月复权表自动更新开始
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+表: C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json
+口径=后复权（首段=1.0）  data_through=2026-11-18  generated_at=2026-11-18T17:33:38+08:00
+交易品种（3 个，来自 C:\Users\29523\Desktop\vnpy\模拟盘simnow\.vntrader\cta_strategy_setting.json、C:\Users\29523\Desktop\vnpy\vnpy-domestic\.vntrader\cta_strategy_setting.json、C:\Users\29523\Desktop\vnpy\实盘\.vntrader\cta_strategy_setting.json）：AG、C、M
+本次更新 3 个品种
+
+取数窗口: 2026-11-11 ~ 2026-11-23（过去 12 天）
+
+AG   SHFE   段 55->55   末段 ag2702     数据到 2026-11-23
+C    DCE    段 71->71   末段 c2701      数据到 2026-11-23
+M    DCE    段 66->66   末段 m2701      数据到 2026-11-23
+全量保护：品种 84 个全部保留，历史段逐字节一致，首段=1.0（后复权）
+
+data_through: 2026-11-18 -> 2026-11-23
+已写入 C:\Users\29523\Desktop\vnpy\vnpy-domestic\data\rollover.json（422.5 KB）
+结果: rc=0 state=updated data_through 2026-11-18 -> 2026-11-23 品种=84 新增=0
+[2026-11-23 22:25:50] 结束
+
+[NotificationManager] 飞书消息发送成功

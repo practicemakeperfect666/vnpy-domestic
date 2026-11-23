@@ -1,4 +1,4 @@
-﻿"""换月复权表（读取侧）。
+"""换月复权表（读取侧）。
 
     from vnpy_domestic.rollover import RolloverTable
 
@@ -8,7 +8,6 @@
 
 from vnpy_domestic.rollover.table import (
     PRODUCT_ALIASES,
-    SCHEMA_VERSION,
     RolloverTable,
     RolloverTableError,
     Segment,
@@ -18,6 +17,6 @@ from vnpy_domestic.rollover.table import (
 )
 
 __all__ = [
-    "PRODUCT_ALIASES", "SCHEMA_VERSION", "RolloverTable", "RolloverTableError",
+    "PRODUCT_ALIASES", "RolloverTable", "RolloverTableError",
     "Segment", "normalize_contract_code", "product_prefixes", "trading_day_of_session",
 ]

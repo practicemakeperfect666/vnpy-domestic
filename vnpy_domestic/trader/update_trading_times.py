@@ -2,10 +2,11 @@
 import csv
 import json
 import os
-import re
 from pathlib import Path
 
 import requests
+
+from vnpy_domestic.domain.contracts import variety_of
 
 
 class TradingTime:
@@ -69,9 +70,8 @@ class TradingTime:
         for strategy_name, strategy_config in config.items():
             vt_symbol = strategy_config.get("vt_symbol", "")
             if vt_symbol:
-                # 提取品种代码（去掉数字后缀）
-                symbol_code = vt_symbol.split(".")[0]
-                symbol_code = re.sub(r"\d+$", "", symbol_code)
+                # 品种代码（去月份/交易所）：统一走 domain.contracts，避免第二套解析规则
+                symbol_code = variety_of(vt_symbol)
                 symbols.add(symbol_code.lower())
                 print(f"   📌 {strategy_name}: {vt_symbol} -> {symbol_code}")
 

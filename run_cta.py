@@ -11,8 +11,6 @@ from datetime import time as dtime
 from pathlib import Path
 from time import sleep
 
-import yaml
-
 # Ensure datetime.now() returns Beijing time (server may run UTC).
 # Windows C runtime can't parse IANA names like "Asia/Shanghai" and falls back
 # to UTC (8h behind), breaking check_trading_period(); system tz is already CST.
@@ -29,15 +27,21 @@ from vnpy.trader.utility import get_file_path
 from vnpy_ctastrategy.base import EVENT_CTA_LOG
 from vnpy_ctp import CtpGateway
 
-from vnpy_domestic.RolloverCtaEngine.RolloverCtaEngine import RolloverCtaEngine
-from vnpy_domestic.trader.feishu_http_control import (
+from vnpy_domestic import register_akshare
+from vnpy_domestic.config import find_secrets, load_secrets
+from vnpy_domestic.feishu import (
     build_control_app,
     load_feishu_control,
     reply_text,
     start_control,
 )
-from vnpy_domestic.trader.notification_manager import NotificationManager
+from vnpy_domestic.notify.service import NotificationManager
+from vnpy_domestic.RolloverCtaEngine.RolloverCtaEngine import RolloverCtaEngine
 from vnpy_domestic.trader.update_trading_times import run_and_save
+
+# vnpy 按 datafeed.name 直接 import "vnpy_akshare"，必须先注册别名再 init_engine
+if not register_akshare():
+    logger.warning("akshare 数据源注册失败：历史 K 线可能加载不到（不影响 CTP 下单）")
 
 SETTINGS["log.active"] = True
 SETTINGS["log.level"] = INFO
@@ -52,7 +56,7 @@ NIGHT_START = dtime(20, 45)
 NIGHT_END = dtime(23, 5)  # 夜盘当日收盘（豆粕/白糖/螺纹/PTA/PVC 等 23:00 收）
 
 # 夜盘是否跨零点：跑到 01:00 收（有色）或 02:30 收（原油/贵金属）的品种时改 True
-NIGHT_CROSS_MIDNIGHT = False
+NIGHT_CROSS_MIDNIGHT = True
 MIDNIGHT_END = dtime(2, 45)  # 跨零点夜盘延续截止（NIGHT_CROSS_MIDNIGHT=True 时生效）
 
 
@@ -77,20 +81,8 @@ def check_trading_period() -> bool:
 
 
 def _load_secrets() -> dict:
-    """读 secrets.yaml（simnow 凭证 / 飞书 webhook），按 cwd → 源码 → home 顺序查找"""
-    paths = [
-        Path.cwd() / ".vntrader" / "secrets.yaml",
-        Path(__file__).resolve().parent / ".vntrader" / "secrets.yaml",
-        Path.home() / ".vntrader" / "secrets.yaml",
-    ]
-    for p in paths:
-        if p.exists():
-            try:
-                with open(p, encoding="utf-8") as f:
-                    return yaml.safe_load(f) or {}
-            except Exception:
-                pass
-    return {}
+    """读 secrets.yaml（simnow 凭证 / 飞书 webhook）；查找顺序见 vnpy_domestic.config。"""
+    return load_secrets()
 
 
 def load_ctp_setting() -> dict:
@@ -149,21 +141,35 @@ def _rollover_alert(text: str, notify=None) -> None:
 
 
 def _rollover_watchdog(notify=None) -> None:
-    """每个交易日 17:30 之后：先快速确认主力有没有变，真的变了才跑全量更新。
+    """每个交易日 17:30：直接跑 rollover_daily.py，把复权表推进到最新交易日。
 
-    跑在守护线程里，不碰交易线程；收盘后阻塞也无所谓。
-    判定链：rollover_check.py（~1 分钟）→ rc==10 才跑 rollover_daily.py（~8 分钟）。
+    两个坑，这里都修掉了：
+    1. **必须跑在父进程**：子进程 15:01 收盘就退出，17:30 时它早没了；
+    2. **不能再"先 check，rc==10 才更新"**：check 只看主力变没变，返回 0 就跳过，
+       而 `data_through`（表覆盖到哪天）只有真正跑 update 才会推进——没有换月的
+       日子表会永远停在原地，超过 10 天引擎就拒绝拿它判主力。
+       rollover_daily 自带 `--skip-fresh`，表已最新时 3 秒内退出，每天跑成本可接受。
     """
     repo = Path(__file__).resolve().parent
     py = sys.executable
-    check = repo / "scripts" / "rollover_check.py"
     daily = repo / "scripts" / "rollover_daily.py"
-    if not check.exists() or not daily.exists():
-        logger.warning("换月表守护：scripts 下缺 rollover_check.py / rollover_daily.py，跳过")
+    if not daily.exists():
+        logger.warning("换月表守护：scripts 下缺 rollover_daily.py，跳过")
         return
 
     run_at = (17, 30)
+    # 完成标记：**同一天只跑一次，跨进程重启也生效**。
+    # 否则为夜盘重开窗口时，只要时间过了 17:30，每次启动都会把 1~2 分钟的更新再跑一遍。
+    # 只有 rc==0 才写标记；失败不写，下次启动会重试。
+    marker = Path.cwd() / ".vntrader" / ".rollover_done"
     done_day = None
+    try:
+        if marker.read_text(encoding="utf-8").strip() == datetime.now().date().isoformat():
+            done_day = datetime.now().date()
+            logger.info(f"换月表：今天已更新过（{marker}），本次启动不重复跑")
+    except OSError:
+        pass
+
     while True:
         try:
             now = datetime.now()
@@ -171,35 +177,44 @@ def _rollover_watchdog(notify=None) -> None:
                     and (now.hour, now.minute) >= run_at
                     and done_day != now.date()):
                 done_day = now.date()
-                logger.info("换月表：开始收盘后检查主力变化")
-                rc = subprocess.call([py, str(check)], cwd=str(repo))
+                logger.info("换月表：开始收盘后更新（内部先查主力再增量写表）")
+                started = time_mod.time()
+                # cwd 用账户目录：脚本据此选 cta_strategy_setting.json 和 secrets.yaml
+                rc = subprocess.call([py, str(daily)], cwd=os.getcwd())
+                logger.info(
+                    f"换月表：更新结束 rc={rc}，"
+                    f"用时 {time_mod.time() - started:.0f}s"
+                )
                 if rc == 0:
-                    logger.info("换月表：主力无变化，无需更新")
-                elif rc == 10:
-                    logger.info("换月表：检测到换月，开始全量更新（收盘后阻塞无所谓）")
-                    started = time_mod.time()
-                    rc2 = subprocess.call([py, str(daily)], cwd=str(repo))
-                    logger.info(
-                        f"换月表：全量更新结束 rc={rc2}，"
-                        f"用时 {time_mod.time() - started:.0f}s"
-                    )
-                    if rc2 != 0:
-                        # 兜底：万一 rollover_daily.py 自己没发出去（崩溃/没配 webhook）
-                        _rollover_alert(notify=notify, text=
-                            f"🚨 换月复权表更新失败（退出码 {rc2}）\n"
-                            f"  交易品种的复权因子可能已过期\n"
-                            f"  日志：{repo / 'scripts' / 'logs'}"
-                        )
+                    try:
+                        marker.parent.mkdir(parents=True, exist_ok=True)
+                        marker.write_text(now.date().isoformat(), encoding="utf-8")
+                    except OSError as exc:
+                        logger.warning(f"换月表：写完成标记失败（不影响本次更新）：{exc}")
                 else:
-                    logger.warning(f"换月表：检查失败 rc={rc}，本次不更新")
+                    # 兜底：万一 rollover_daily.py 自己没发出去（崩溃/没配 webhook）
                     _rollover_alert(notify=notify, text=
-                        f"⚠️ 换月表检查失败（退出码 {rc}）\n"
-                        f"  本次未能确认主力是否变化\n"
+                        f"🚨 换月复权表更新失败（退出码 {rc}）\n"
+                        f"  交易品种的复权因子可能已过期\n"
                         f"  日志：{repo / 'scripts' / 'logs'}"
                     )
         except Exception as exc:
             logger.error(f"换月表守护线程异常：{exc}")
         sleep(60)
+
+
+def _wait_or_stop(seconds: float, child_conn) -> bool:
+    """启动阶段的 sleep：每秒检查一次父进程有没有发 stop，能及时干净退出。"""
+    deadline = time_mod.time() + seconds
+    while time_mod.time() < deadline:
+        sleep(min(1.0, max(0.0, deadline - time_mod.time())))
+        if child_conn is not None and child_conn.poll():
+            try:
+                if child_conn.recv() == "stop":
+                    return True
+            except EOFError:
+                return True
+    return False
 
 
 def run_child(child_conn=None) -> None:
@@ -219,7 +234,10 @@ def run_child(child_conn=None) -> None:
         logger.error(f"CTP 配置加载失败（CTP_MODE={mode}），子进程退出。{hint}")
         sys.exit(1)
 
-    notify = NotificationManager(feishu_webhook=os.getenv("FEISHU_WEBHOOK", ""))
+    notify = NotificationManager(
+        feishu_webhook=os.getenv("FEISHU_WEBHOOK", ""),
+        account=os.getenv("CTP_MODE", "real"),
+    )
     notify.set_log_callback(lambda msg: logger.info(f"[Notify] {msg}"))
 
     event_engine: EventEngine = EventEngine()
@@ -237,7 +255,14 @@ def run_child(child_conn=None) -> None:
     logger.info("连接CTP接口")
 
     logger.info("等待CTP连接和数据加载...")
-    sleep(40)
+    if _wait_or_stop(40, child_conn):
+        logger.info("启动阶段收到停止（等待 CTP 时），退出")
+        try:
+            main_engine.close()
+        except Exception as exc:
+            logger.error(f"启动阶段关闭主引擎失败：{exc}")
+        notify.close()
+        sys.exit(0)
 
     # 修复 vnpy 空/损坏 JSON 文件导致崩溃的 bug（size==0 或 json 解析失败都重置）
     for filename in ("cta_strategy_setting.json", "cta_strategy_data.json"):
@@ -266,26 +291,67 @@ def run_child(child_conn=None) -> None:
         target=cta_engine.sync_margin_rates, daemon=True
     ).start()
 
-    sleep(60)
+    if _wait_or_stop(60, child_conn):
+        logger.info("启动阶段收到停止（初始化后），退出")
+        try:
+            cta_engine.stop_all_strategies()
+        except Exception as exc:
+            logger.error(f"启动阶段停止策略失败：{exc}")
+        try:
+            cta_engine._mark_stale_orders()
+        except Exception as exc:
+            logger.error(f"启动阶段标记挂单失败：{exc}")
+        try:
+            cta_engine.reset_daily_pl()
+        except Exception as exc:
+            logger.error(f"启动阶段归零盈亏失败：{exc}")
+        try:
+            main_engine.close()
+        except Exception as exc:
+            logger.error(f"启动阶段关闭主引擎失败：{exc}")
+        notify.close()
+        sys.exit(0)
     logger.info("CTA策略全部初始化")
 
     cta_engine.send_rollover_init_summary()
     cta_engine.start_all_strategies()
     logger.info("CTA策略全部启动")
 
-    # 收盘后自动检查/更新换月表（守护线程，不阻塞交易）
-    threading.Thread(target=_rollover_watchdog, args=(notify,), daemon=True,
-                     name="rollover-watchdog").start()
-    logger.info("换月表守护线程已启动（每交易日 17:30 后检查主力变化）")
+    # 换月表守护线程**不在这里**：子进程 15:01 收盘就退出，17:30 的更新必须由
+    # 常驻的父进程负责（见 run_parent 里的 start）。
 
-    sleep(60)
+    if _wait_or_stop(60, child_conn):
+        logger.info("启动阶段收到停止（启动后），退出")
+        try:
+            cta_engine.send_daily_pl_summary()
+        except Exception as exc:
+            logger.error(f"启动阶段发送盈亏汇总失败：{exc}")
+        try:
+            cta_engine.stop_all_strategies()
+        except Exception as exc:
+            logger.error(f"启动阶段停止策略失败：{exc}")
+        try:
+            cta_engine._mark_stale_orders()
+        except Exception as exc:
+            logger.error(f"启动阶段标记挂单失败：{exc}")
+        try:
+            cta_engine.reset_daily_pl()
+        except Exception as exc:
+            logger.error(f"启动阶段归零盈亏失败：{exc}")
+        try:
+            main_engine.close()
+        except Exception as exc:
+            logger.error(f"启动阶段关闭主引擎失败：{exc}")
+        notify.close()
+        sys.exit(0)
     notify.send_startup_notification()
 
     try:
         # 启动后发一次账户报告（含系统状态）
         sleep(5)
         notify.send_account_report(
-            main_engine, order_stats=cta_engine.get_daily_order_stats()
+            main_engine, order_stats=cta_engine.get_daily_order_stats(),
+            engine=cta_engine,
         )
 
         last_report_time = time_mod.time()
@@ -314,15 +380,33 @@ def run_child(child_conn=None) -> None:
                 logger.error("300 秒无任何 CTP 事件（事件线程可能已停止），应急退出")
                 notify.send_text("🚨 事件线程疑似停止，子进程应急退出等待重启")
                 try:
+                    cta_engine.send_daily_pl_summary()
+                except Exception as exc:
+                    logger.error(f"应急发送当日盈亏汇总失败：{exc}")
+                try:
                     cta_engine.stop_all_strategies()
                 except Exception as exc:
                     logger.error(f"应急停止策略失败：{exc}")
+                try:
+                    cta_engine._mark_stale_orders()
+                except Exception as exc:
+                    logger.error(f"应急标记挂单失败：{exc}")
+                try:
+                    cta_engine.reset_daily_pl()
+                except Exception as exc:
+                    logger.error(f"应急归零盈亏失败：{exc}")
+                try:
+                    if cta_engine.monitor:
+                        cta_engine.monitor.close()
+                except Exception as exc:
+                    logger.error(f"应急关闭监控写库失败：{exc}")
                 notify.close(3)
                 os._exit(2)
 
             if time_mod.time() - last_report_time >= REPORT_INTERVAL:
                 notify.send_account_report(
-                    main_engine, order_stats=cta_engine.get_daily_order_stats()
+                    main_engine, order_stats=cta_engine.get_daily_order_stats(),
+                    engine=cta_engine,
                 )
                 last_report_time = time_mod.time()
 
@@ -338,15 +422,15 @@ def run_child(child_conn=None) -> None:
     logger.info("落库并归零累计盈亏...")
     cta_engine.reset_daily_pl()
 
-    # 只在日盘收盘后（15:00 后、夜盘开盘前）标记挂单失效；
-    # 夜盘是次日交易日的开始，夜盘挂单保留到次日日盘 15:00 收盘才失效
-    now = datetime.now().time()
-    if DAY_END <= now < NIGHT_START:
-        logger.info("标记未成交挂单失效...")
-        cta_engine._mark_stale_orders()
-
-    logger.info("停止所有策略...")
+    logger.info("停止所有策略（撤挂单）...")
     cta_engine.stop_all_strategies()
+
+    # 进程即将退出：本账户所有非终态委托都不可能再由本进程管理。
+    # 先给撤单回报 1 秒落库，再把 SUBMITTING/NOTTRADED/PARTTRADED 统一标记为已撤销
+    # （只改本账户，避免实盘/模拟盘互相覆盖）。
+    sleep(1)
+    logger.info("标记未成交挂单失效...")
+    cta_engine._mark_stale_orders()
     # 通知已改为异步队列：退出前先把引擎那条（日报/成交）和子进程这条都发完
     cta_engine.notify.close()
     notify.send_shutdown_notification()
@@ -384,6 +468,24 @@ def run_parent() -> None:
     print("启动CTA策略守护父进程")
     print("策略配置将由CTA引擎自动加载")
     print("=" * 60, flush=True)
+
+    # 账户隔离：配置/策略都按 cwd 下的 .vntrader 读；不在账户目录时给出提示
+    if not (Path.cwd() / ".vntrader").is_dir():
+        print(
+            "⚠️ 当前目录没有 .vntrader：配置会回退到仓库/家目录，"
+            "建议 cd 到账户目录再启动",
+            flush=True,
+        )
+    if Path.cwd().resolve() == Path(__file__).resolve().parent:
+        print(
+            "⚠️ 当前在仓库根目录运行：会读仓库级 .vntrader；"
+            "请 cd 到账户目录再启动",
+            flush=True,
+        )
+
+    # 账户目录有 .vntrader 但 secrets 缺失时，通知/控制会静默不可用，明确提示
+    if find_secrets() is None:
+        print("⚠️ 未找到 .vntrader/secrets.yaml：通知/飞书控制不可用", flush=True)
 
     # 启动时确认 CTP 凭证存在（simnow 读 secrets.yaml，实盘读环境变量）
     mode = os.getenv("CTP_MODE", "real")
@@ -450,6 +552,16 @@ def run_parent() -> None:
                     flush=True,
                 )
 
+    # ── 换月表守护：必须由常驻的父进程负责 ──
+    # 子进程 15:01 收盘就退出，17:30 时线程已经不存在；父进程跨日盘/夜盘常驻。
+    # 通知用父进程自己的 NotificationManager（子进程那个在收盘时就 close 了）。
+    notify = NotificationManager(feishu_webhook=os.getenv("FEISHU_WEBHOOK", ""))
+    threading.Thread(
+        target=_rollover_watchdog, args=(notify,), daemon=True,
+        name="rollover-watchdog",
+    ).start()
+    print("🕒 换月表守护已启动（每交易日 17:30 更新 data/rollover.json）", flush=True)
+
     child_process = None
     parent_conn = None
     restart_count = 0
@@ -477,9 +589,9 @@ def run_parent() -> None:
                 )
                 if parent_conn is not None:
                     parent_conn.send("stop")
-                child_process.join(timeout=30)
+                child_process.join(timeout=120)
                 if child_process.is_alive():
-                    print("⚠️ 子进程未在30秒内退出，强制终止", flush=True)
+                    print("⚠️ 子进程未在120秒内退出，强制终止", flush=True)
                     child_process.terminate()
                     child_process.join(timeout=5)
                     if child_process.is_alive():
@@ -494,7 +606,7 @@ def run_parent() -> None:
             print("🔄 飞书指令：重启子进程（正常退出旧子进程）", flush=True)
             if parent_conn is not None:
                 parent_conn.send("stop")
-            child_process.join(timeout=30)
+            child_process.join(timeout=120)
             if child_process.is_alive():
                 child_process.terminate()
                 child_process.join(timeout=5)
@@ -548,7 +660,13 @@ def run_parent() -> None:
                     print("✅ 子进程已关闭")
                 else:
                     print("⏹ 非交易时段，等待子进程自动关闭...")
-                    sleep(10)
+                    # 启动阶段也能被 stop 打断，避免只等 30 秒就强杀
+                    if parent_conn is not None:
+                        try:
+                            parent_conn.send("stop")
+                        except Exception as exc:
+                            print(f"⚠️ 发送停止指令失败：{exc}", flush=True)
+                    sleep(30)
                     if child_process and child_process.is_alive():
                         print("⚠️ 子进程未自动退出，强制终止...")
                         child_process.terminate()
@@ -586,10 +704,15 @@ def run_parent() -> None:
     if child_process is not None and child_process.is_alive():
         print("🔄 正在终止子进程...")
         child_process.terminate()
-        child_process.join(timeout=10)
+        child_process.join(timeout=30)
         if child_process.is_alive():
             child_process.kill()
         print("✅ 子进程已终止")
+
+    try:
+        notify.close()
+    except Exception:
+        pass
 
     print("=" * 60)
     print("✅ 程序正常退出")

@@ -234,6 +234,8 @@ def make_engine(fills, positions=None, pos=3, tick=None) -> tuple:
         ("cancel_all", strategy.strategy_name)
     )
     engine.stop_strategy = lambda name: engine.actions.append(("stop", name))
+    # 移仓线程只投递停策略请求，由事件线程执行
+    engine._request_stop = lambda name: engine.actions.append(("stop", name))
     engine.start_strategy = lambda name: engine.actions.append(("start", name))
     engine.sync_strategy_data = lambda strategy: None
 

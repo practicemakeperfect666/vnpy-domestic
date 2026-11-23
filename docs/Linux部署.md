@@ -139,6 +139,8 @@ User=ubuntu
 WorkingDirectory=/home/ubuntu/vnpy-domestic
 ExecStart=/home/ubuntu/miniconda3/envs/vnpy/bin/python /home/ubuntu/vnpy-domestic/run_cta.py
 Restart=always
+KillMode=mixed
+TimeoutStopSec=150
 RestartSec=10
 StandardOutput=journal
 StandardError=journal
@@ -346,7 +348,7 @@ journalctl -u vnpy-rollover.service -n 50        # 看上次执行
 - 脚本自带单实例文件锁（系统临时目录下 `vnpy_rollover_update.lock`），和交易进程内的守护线程
   同时跑也不会互相踩
 - 只更新「实际在交易的品种」（从 `.vntrader/cta_strategy_setting.json` 读），只取最近 12 天日线，
-  增量追加、历史段不动，写完做四项全量保护校验（品种数/段数/历史段/anchor）
+  增量追加、历史段不动，写完做四项全量保护校验（品种数/段数/历史段/首段因子=1.0）
 - 日志在 `scripts/logs/rollover_update_YYYYMM.log`，飞书会收到「已更新 / 已推进 / 失败」通知
 - 只想确认主力有没有变、不想动表：跑 `scripts/rollover_check.py`（约 20 秒，只读，
   退出码 `0`=无变化 `10`=需要更新 `1`=取数失败）

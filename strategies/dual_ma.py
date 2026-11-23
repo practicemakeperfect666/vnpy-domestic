@@ -59,12 +59,14 @@ class DualMaStrategy(CtaTemplate):
 
         if cross_over and self.pos <= 0:
             if self.trading:
-                self.buy(bar.close_price + 5, self.fixed_size)
+                tick = self.get_pricetick() or 0.01
+                self.buy(bar.close_price + tick * 5, self.fixed_size)
                 self.write_log(f"🟢 开多信号 close={bar.close_price:.2f}")
 
         elif cross_below and self.pos > 0:
             if self.trading:
-                self.sell(bar.close_price - 5, abs(self.pos))
+                tick = self.get_pricetick() or 0.01
+                self.sell(bar.close_price - tick * 5, abs(self.pos))
                 self.write_log(f"🔴 平多信号 close={bar.close_price:.2f}")
 
     def on_order(self, order: OrderData) -> None:

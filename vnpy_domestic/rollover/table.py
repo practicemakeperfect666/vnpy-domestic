@@ -11,12 +11,13 @@
 from __future__ import annotations
 
 import json
-from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+# 换月表只有一种口径：统一后复权（每个品种首段 factor = 1.0，之后按换月比例
+# 累乘，最新价 = 真实价 × 累计因子）。不再带 schema/anchor 标记；读到首段因子
+# 不是 1.0 的表直接报错。
 
 # 库内后缀 / vnpy 标准后缀
 EXCHANGE_DB_SUFFIX = {
@@ -150,8 +151,6 @@ class RolloverTable:
 
     def __init__(self, payload: dict) -> None:
         self._validate_header(payload)
-        self.schema: int = payload["schema"]
-        self.anchor: date = date.fromisoformat(payload["anchor"])
         self.data_through: date = date.fromisoformat(payload["data_through"])
         self.generated_at: str = payload.get("generated_at", "")
         self._segments: dict[str, list[Segment]] = {}
@@ -168,17 +167,13 @@ class RolloverTable:
 
     # ---------- 加载与校验 ----------
     @classmethod
-    def load(cls, path: str | Path) -> RolloverTable:
+    def load(cls, path: str | Path) -> "RolloverTable":
         with open(path, encoding="utf-8") as f:
             return cls(json.load(f))
 
     @staticmethod
     def _validate_header(payload: dict) -> None:
-        if payload.get("schema") != SCHEMA_VERSION:
-            raise RolloverTableError(
-                f"schema 不支持：{payload.get('schema')!r}（本代码只认 {SCHEMA_VERSION}）"
-            )
-        for key in ("anchor", "data_through", "products"):
+        for key in ("data_through", "products"):
             if key not in payload:
                 raise RolloverTableError(f"表缺少字段 {key}")
         if not payload["products"]:
@@ -187,6 +182,10 @@ class RolloverTable:
     def _validate_segments(self, product: str, segments: list[Segment]) -> None:
         if not segments:
             raise RolloverTableError(f"{product}: segments 为空")
+        if abs(segments[0].factor - 1.0) > 1e-9:
+            raise RolloverTableError(
+                f"{product}: 后复权首段因子必须为 1.0（实际 {segments[0].factor}）"
+            )
         previous = None
         for seg in segments:
             if previous is not None and seg.day <= previous:
@@ -205,30 +204,8 @@ class RolloverTable:
     def products(self) -> list[str]:
         return sorted(self._segments)
 
-    def segment_of(self, product: str, day: date) -> Segment:
-        """给定交易日，返回最后一段 day <= 入参 的段。
-
-        早于第一段 → 抛错（表没覆盖到，回测区间要检查）。
-        晚于 data_through → 用最后一段（实盘就是这种情况）。
-        """
-        key = product.upper()
-        if key not in self._segments:
-            raise RolloverTableError(f"表里没有品种 {product}")
-        index = bisect_right(self._days[key], day) - 1
-        if index < 0:
-            raise RolloverTableError(
-                f"{product}: {day} 早于表的第一段 {self._days[key][0]}"
-            )
-        return self._segments[key][index]
-
     def latest(self, product: str) -> Segment:
         key = product.upper()
         if key not in self._segments:
             raise RolloverTableError(f"表里没有品种 {product}")
         return self._segments[key][-1]
-
-    def first_day(self, product: str) -> date:
-        key = product.upper()
-        if key not in self._segments:
-            raise RolloverTableError(f"表里没有品种 {product}")
-        return self._days[key][0]

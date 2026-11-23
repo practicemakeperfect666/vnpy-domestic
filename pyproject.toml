@@ -22,10 +22,11 @@ dependencies = [
     "fastapi",
     "uvicorn",
     "sqlalchemy",
+    "websockets>=10.4",
 ]
 
 [tool.setuptools.packages.find]
-include = ["vnpy_domestic*"]
+include = ["vnpy_domestic*", "web_backend*"]
 
 # ────────────────────────── ruff ──────────────────────────
 # 代码风格基线。设计取舍见各 ignore 注释。
@@ -56,5 +57,9 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # vnpy 生态惯例：引擎模块目录用 CamelCase（vnpy 自己的 vnpy_ctastrategy 也是）。
 "vnpy_domestic/RolloverCtaEngine/*" = ["N999"]
+
+# FastAPI 的 Depends(get_db) 必须写在默认参数里，B008 在这里是误报；
+# seed_demo 顶部的 "sys.path 注入后 import" 使 E402 的 noqa 变得多余。
+"web_backend/*" = ["B008", "RUF100"]
 "tests/*" = ["RUF012"]
 "scripts/*" = ["RUF012"]

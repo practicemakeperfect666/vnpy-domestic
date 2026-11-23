@@ -39,13 +39,13 @@ ALL_EXCHANGES = ("SHFE", "CZCE", "CFFEX", "INE", "GFEX")
 
 
 def _notify(text: str) -> bool:
-    """尽力发通知（读 .vntrader/secrets.yaml），失败只打印，不影响退出码。"""
+    """尽力发通知（读当前目录 `.vntrader/secrets.yaml`；存在 .vntrader 时只读它），
+    失败只打印，不影响退出码。"""
     try:
         sys.path.insert(0, str(ROOT))
         from vnpy_domestic.trader.notification_manager import NotificationManager
 
-        secrets = ROOT / ".vntrader" / "secrets.yaml"
-        nm = NotificationManager(config_path=secrets if secrets.exists() else None)
+        nm = NotificationManager()
         ok = nm.send_text(text)
         nm.close(timeout=6.0)
         return ok
@@ -73,9 +73,8 @@ def main() -> int:
     args = ap.parse_args()
 
     payload = json.loads(Path(args.table).read_text(encoding="utf-8"))
-    anchor = payload["anchor"]
     print(f"表: {args.table}")
-    print(f"anchor={anchor}  data_through={payload['data_through']}\n")
+    print(f"口径=后复权（首段=1.0）  data_through={payload['data_through']}\n")
 
     targets = sorted({p.strip().upper() for p in args.products.split(",") if p.strip()}
                      or upd.trading_products(upd.LIVE_TABLE.parents[1])

@@ -85,7 +85,6 @@ def _snapshot() -> dict:
     except Exception:
         return {}
     return {
-        "anchor": d.get("anchor"),
         "through": d.get("data_through"),
         "segs": {p: len(i.get("segments", [])) for p, i in d.get("products", {}).items()},
         "items": {p: i.get("segments", []) for p, i in d.get("products", {}).items()},
@@ -109,12 +108,16 @@ def _diff(before: dict, after: dict) -> tuple[str, list[str]]:
 
 
 def _notify(text: str) -> bool:
-    """尽力发一条通知；没配 webhook 就只写日志，绝不影响更新结果。"""
+    """尽力发一条通知；没配 webhook 就只写日志，绝不影响更新结果。
+
+    不指定 config_path：NotificationManager 读当前账户目录的 `.vntrader/secrets.yaml`
+    （存在 `.vntrader` 时不再回退仓库/家目录），
+    从哪个账户目录触发就用哪个账户的机器人（实盘/模拟盘各自一个 webhook）。
+    """
     try:
         from vnpy_domestic.trader.notification_manager import NotificationManager
 
-        secrets = ROOT / ".vntrader" / "secrets.yaml"
-        nm = NotificationManager(config_path=secrets if secrets.exists() else None)
+        nm = NotificationManager()
         ok = nm.send_text(text)
         nm.close(timeout=6.0)          # 把队列里的消息发完再退出
         if not ok:
@@ -129,7 +132,6 @@ RC_REASON = {
     1: "脚本异常（看日志 traceback）",
     2: "表自校验失败（RolloverTable 拒绝）",
     3: "两份表 md5 不一致",
-    4: "anchor 与期望值不符",
     5: "全量保护触发（品种丢失 / 段数变少 / 历史段被改写）",
 }
 
@@ -139,9 +141,12 @@ def _log_hint() -> str:
 
 
 def main() -> int:
+    # 默认**不再带 --skip-fresh**：data_through 是全表共享的一个日期，而不同账户
+    # 交易的品种不同（实盘 5 个、模拟盘 10 个）。只要有一个账户先把表推到最新，
+    # --skip-fresh 就会短路掉其它账户品种的更新。17:30 收盘后多花 30~60 秒做一次
+    # 12 天增量，比"表看着新、实际有品种落后"安全得多。
+    # 仍然可以显式传 --skip-fresh（手动/计划任务重复触发时用）。
     args = sys.argv[1:]
-    if not args:
-        args = ["--skip-fresh"]
 
     before = _snapshot()
     print(f"\n{'=' * 70}")
@@ -166,22 +171,21 @@ def main() -> int:
     if "--dry-run" in args:                     # dry-run 不落盘，不算一次更新
         state = "dryrun"
     old_t, new_t = before.get("through"), after.get("through")
-    anchor = after.get("anchor")
     n_products = len(after.get("segs", {}))
 
     print(f"结果: rc={rc} state={state} data_through {old_t} -> {new_t} "
-          f"anchor={anchor} 品种={n_products} 新增={len(added)}")
+          f"品种={n_products} 新增={len(added)}")
     print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] 结束\n")
 
     if rc == 0 and state == "updated" and added:
         body = "\n".join(f"  · {a}" for a in added[:12])
         more = f"\n  · …共 {len(added)} 个" if len(added) > 12 else ""
         _notify(f"📅 换月复权表已更新\n"
-                f"  {old_t} → {new_t}｜品种 {n_products}｜anchor {anchor}\n"
+                f"  {old_t} → {new_t}｜品种 {n_products}\n"
                 f"  新增 {len(added)} 个换月点：\n{body}{more}")
     elif rc == 0 and state == "updated":
         _notify(f"📅 换月复权表已推进\n"
-                f"  {old_t} → {new_t}｜品种 {n_products}｜anchor {anchor}\n"
+                f"  {old_t} → {new_t}｜品种 {n_products}\n"
                 f"  本次无新增换月点（仅数据日期前移）")
     elif rc == 0 and state == "nochange":
         _notify(f"✅ 换月复权表已是最新（{new_t}），本次无变化｜品种 {n_products}")
@@ -194,7 +198,7 @@ def main() -> int:
         reason = RC_REASON.get(rc, "未知原因")
         _notify(f"🚨 换月复权表更新失败\n"
                 f"  退出码 {rc}：{reason}\n"
-                f"  data_through 仍为 {new_t}｜anchor {anchor}｜品种 {n_products}\n"
+                f"  data_through 仍为 {new_t}｜品种 {n_products}\n"
                 f"  日志：{_log_hint()}")
 
     # 成功但表仍然落后（akshare 没数据 / 全部被跳过）：也要提醒

@@ -8,7 +8,8 @@
 - 防抖：新合约连续 lead 日领先才切，切换后冷却 cooldown 日
 - 交割过滤优先级高于防抖：实物交割合约在「交割月起始日 - 5 天」失去资格
 - ratio = close[旧, T-1] / close[新, T-1]；缺任一 → 抛错，绝不写 1.0
-- anchor 当日 factor = 1.0（固定不变，重算不会平移历史因子）
+- 统一后复权：每个品种**首段 factor = 1.0**，之后按 ratio 累乘；
+  最新价 = 真实价 × 累计因子，历史因子不会因为换基准日而漂移
 """
 
 from __future__ import annotations
@@ -81,22 +82,6 @@ def is_eligible(contract: str, day: date, product: str) -> bool:
     if start is None:
         raise RolloverCoreError(f"合约代码无法解析交割月：{contract!r}")
     return day < start - timedelta(days=DELIVERY_GUARD_DAYS)
-
-
-def build_daily(rows) -> dict[str, dict[date, DayClose]]:
-    """rows: [(contract, day, close, oi)]，入口已保证是「日盘最后一根」。"""
-    daily: dict[str, dict[date, DayClose]] = {}
-    for contract, day, close, oi in rows:
-        daily.setdefault(contract, {})[day] = DayClose(day, float(close), float(oi))
-    return daily
-
-
-def calendar_of(daily: dict[str, dict[date, DayClose]]) -> list[date]:
-    """交易日历由数据自身推导：任一合约日盘有 bar 的日期。"""
-    days: set[date] = set()
-    for series in daily.values():
-        days.update(series)
-    return sorted(days)
 
 
 def pick_raw_main(daily: dict[str, dict[date, DayClose]], days: list[date],
@@ -208,8 +193,8 @@ def _close_after(series: dict[date, DayClose], day: date) -> DayClose | None:
 
 
 def compute_segments(daily: dict[str, dict[date, DayClose]], main: dict[date, str],
-                     days: list[date], anchor: date, product: str = "") -> list[list]:
-    """按换月点累积 factor，并把 anchor 当日归一为 1.0。"""
+                     days: list[date], product: str = "") -> list[list]:
+    """按换月点累积 factor（标准后复权：首段 = 1.0，之后逐段累乘）。"""
     segments: list[list] = []
     factor = 1.0
     previous_contract: str | None = None
@@ -221,7 +206,7 @@ def compute_segments(daily: dict[str, dict[date, DayClose]], main: dict[date, st
             continue
 
         if previous_contract is None:
-            segments.append([day, contract, factor])
+            segments.append([day, contract, round(factor, 10)])
         elif contract != previous_contract:
             old_series = daily.get(previous_contract, {})
             new_series = daily.get(contract, {})
@@ -246,27 +231,16 @@ def compute_segments(daily: dict[str, dict[date, DayClose]], main: dict[date, st
                         f"两侧数据断层 {gap} 天（旧 {old_row.day} / 新 {new_row.day}）"
                     )
 
-            factor *= old_row.close / new_row.close
+            factor = round(factor * old_row.close / new_row.close, 10)
             segments.append([day, contract, factor])
 
         previous_contract, previous_day = contract, day
 
-    # anchor 归一：anchor 当日所在的段因子置为 1.0
-    anchor_factor = None
-    for segment in segments:
-        if segment[0] <= anchor:
-            anchor_factor = segment[2]
-        else:
-            break
-    if anchor_factor:
-        # 保留 10 位：4 位会让复权序列差 0.01 点量级，6 位差 0.003 点，
-        # 而 round_to(pricetick) 对 0.003 的差异是敏感的（换月前后成交价会跳一个 tick）
-        segments = [[d, c, round(f / anchor_factor, 10)] for d, c, f in segments]
     return segments
 
 
 def build_product(daily: dict[str, dict[date, DayClose]], product: str, *,
-                  anchor: date, lead_days: int = 4,
+                  lead_days: int = 4,
                   cooldown_days: int = 4) -> dict:
     """一个品种：daily → {"segments": [...], "data_through": date}。"""
     days = sorted({day for series in daily.values() for day in series})
@@ -280,7 +254,7 @@ def build_product(daily: dict[str, dict[date, DayClose]], product: str, *,
 
     main = apply_debounce(raw, days, product, daily=daily,
                           lead_days=lead_days, cooldown_days=cooldown_days)
-    segments = compute_segments(daily, main, days, anchor, product)
+    segments = compute_segments(daily, main, days, product)
     if not segments:
         raise RolloverCoreError(f"{product}: 生成不出 segments")
     return {"segments": segments, "data_through": days[-1],
