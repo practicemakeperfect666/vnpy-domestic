@@ -10,8 +10,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from sqlalchemy import create_engine
+from vnpy.trader.constant import Offset
 
 from vnpy_domestic.monitor.models import Base, Settlement
+from vnpy_domestic.pnl.lots import settle_close
 from vnpy_domestic.RolloverCtaEngine.RolloverCtaEngine import (
     RolloverCtaEngine,
 )
@@ -152,3 +154,36 @@ def _prev_weekday(day):
     while d.weekday() >= 5:
         d = date.fromordinal(d.toordinal() - 1)
     return d.isoformat()
+
+
+def test_cffex_close_does_not_consume_other_contract_lots():
+    """CFFEX 换月：平旧腿不能吃掉"当天新开的、另一个合约"的批次。
+
+    CFFEX 的平仓规则是**先平今仓**，而换月时新腿正好是今天开的。
+    批次里不带合约的话，平旧腿会先把新腿那批吃掉 → 拿新合约的价格当旧仓成本价，
+    已实现盈亏记错、剩下的旧批次又变成新仓的成本，浮盈也跟着错。
+    """
+    today, yesterday = "2026-11-28", "2026-11-27"
+    old, new = "IF2612.CFFEX", "IF2703.CFFEX"
+    lots = [
+        [2.0, 4000.0, yesterday, None, old],   # 旧仓
+        [2.0, 4100.0, today, None, new],       # 新腿，今天刚开
+    ]
+
+    pl, details = settle_close(
+        lots, "CFFEX", Offset.CLOSE, 2, today, 4050.0, 1,
+        with_details=True, vt_symbol=old,
+    )
+
+    assert details and details[0][1] == 4000.0, "必须按旧合约的开仓价配对"
+    assert pl == (4050.0 - 4000.0) * 2
+    assert lots == [[2.0, 4100.0, today, None, new]], "新腿批次不能被吃掉"
+
+    # 反证：不传 vt_symbol 时，先平今排序会先吃新腿那批（这就是修复前的行为）
+    naive = [
+        [2.0, 4000.0, yesterday, None, old],
+        [2.0, 4100.0, today, None, new],
+    ]
+    _pl, naive_details = settle_close(
+        naive, "CFFEX", Offset.CLOSE, 2, today, 4050.0, 1, with_details=True)
+    assert naive_details[0][1] == 4100.0

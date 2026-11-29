@@ -1,7 +1,7 @@
 """换月表 -> 主力合约的解析策略（缓存 / 过期拒绝 / 失败去重）。
 
 三件事必须一起做，否则会出现“回测一条线、实盘另一条线”：
-1. 读表按 **mtime 热加载**：`rollover_daily.py` 覆盖文件后不用重启；
+1. 读表按 **mtime 热加载**：`vnpy_domestic.rollover.daily` 覆盖文件后不用重启；
 2. 缓存键带表版本：只按品种缓存会让运行期永远返回启动时的合约；
 3. `data_through` 超过 10 天拒绝判主力（记 ERROR + 每天只提醒一次），
    表里没有的品种返回 None，**不静默退回新浪**。
@@ -16,13 +16,29 @@ from pathlib import Path
 from vnpy_domestic.config import REPO_ROOT
 from vnpy_domestic.rollover.table import RolloverTable
 
-# 表超过这么多天没更新就拒绝拿它判主力（rollover_daily.py 每天会覆盖）
+# 表超过这么多天没更新就拒绝拿它判主力（vnpy_domestic.rollover.daily 每天会覆盖）
 MAX_TABLE_STALE_DAYS = 10
 
 
 def table_path() -> Path:
-    """表位置：`ROLLOVER_TABLE` 环境变量优先，否则仓库 `data/rollover.json`。"""
-    return Path(os.getenv("ROLLOVER_TABLE") or (REPO_ROOT / "data" / "rollover.json"))
+    """表位置：`ROLLOVER_TABLE` > 仓库 `data/rollover.json` > 当前目录下的 data/ 与 .vntrader/。
+
+    后面两个候选是给「非 editable 安装」准备的：`pip install .` 时 REPO_ROOT 变成
+    site-packages，仓库里的 data/rollover.json 不会被打进包，只认第一个候选的话
+    换月表永远读不到（引擎每天推一次"表不可读"告警，换月静默失效）。
+    """
+    env = (os.getenv("ROLLOVER_TABLE") or "").strip()
+    if env:
+        return Path(env)
+    primary = REPO_ROOT / "data" / "rollover.json"
+    for candidate in (
+        primary,
+        Path.cwd() / "data" / "rollover.json",
+        Path.cwd() / ".vntrader" / "rollover.json",
+    ):
+        if candidate.exists():
+            return candidate
+    return primary      # 都不存在：报规范路径，错误信息才指得对地方
 
 
 def get_table(host) -> RolloverTable:
@@ -79,7 +95,8 @@ def fetch_main_contract(host, variety: str) -> str | None:
         report_failure(
             host, variety,
             f"换月表已过期 {stale_days} 天（data_through={table.data_through}），"
-            f"不用于判断 {variety} 主力；请先跑回测仓的 scripts/daily.py",
+            f"不用于判断 {variety} 主力；"
+            f"请先跑 python -m vnpy_domestic.rollover.daily",
             urgent=True,
         )
         return None

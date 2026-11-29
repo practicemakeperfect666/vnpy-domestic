@@ -5,6 +5,7 @@ Run with:
 """
 
 import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager
 
@@ -13,14 +14,24 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from .api import router as api_router
-from .db import init_db
+from .db import init_db, init_market, init_realtime
 from .ws import broadcast_loop
 from .ws import router as ws_router
+
+logger = logging.getLogger("web_backend.main")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    try:
+        init_realtime()
+    except Exception:
+        logger.exception("realtime.db 初始化失败，当前状态接口将不可用")
+    try:
+        init_market()
+    except Exception:
+        logger.exception("market.db 初始化失败，K 线接口将不可用")
     task = asyncio.create_task(broadcast_loop())
     yield
     task.cancel()

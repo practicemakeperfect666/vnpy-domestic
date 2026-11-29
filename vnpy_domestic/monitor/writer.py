@@ -6,35 +6,48 @@ batches and commits. A write failure is logged and never raised back
 into the trading loop.
 """
 
+import contextlib
 import logging
 import os
 import queue
 import threading
 import time
-from dataclasses import dataclass
 
-from sqlalchemy import create_engine, func, select, update
+from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from .migrate import prepare
-from .models import Position
 
 logger = logging.getLogger("monitor_writer")
 
+# 队列上限：写线程卡住时（后端长时间持锁、磁盘慢、库被占）宁可丢最旧的监控行，
+# 也不能让交易进程内存一路涨到 OOM —— 交易进程的可用性优先于监控完整性。
+WRITE_QUEUE_MAX = 20000
 
-@dataclass
-class PositionLive:
-    """每 3 秒只更新最新一条持仓快照，不新增历史行。"""
-    account: str
-    strategy: str
-    vt_symbol: str
-    direction: str
-    volume: float
-    avg_price: float
-    pnl: float
-    pnl_mtm: float
-    trading_day: str
-    snapshot_time: str
+_last_full_log: dict[str, float] = {}
+
+
+def _log_queue_full(label: str) -> None:
+    """队列满的告警限频到 60 秒一次，避免刷爆日志。"""
+    now = time.time()
+    if now - _last_full_log.get(label, 0.0) < 60.0:
+        return
+    _last_full_log[label] = now
+    logger.error("%s 写库队列已满：已丢弃最旧的行（写线程可能被 DB 锁住）", label)
+
+
+def enqueue_drop_oldest(q: queue.Queue, item, label: str) -> None:
+    """非阻塞入队；满了就丢最旧的一条再放新的（绝不反压交易线程）。"""
+    try:
+        q.put_nowait(item)
+        return
+    except queue.Full:
+        pass
+    with contextlib.suppress(queue.Empty):
+        q.get_nowait()
+    with contextlib.suppress(queue.Full):
+        q.put_nowait(item)
+    _log_queue_full(label)
 
 
 class MonitorWriter:
@@ -51,7 +64,7 @@ class MonitorWriter:
             conn.exec_driver_sql("PRAGMA busy_timeout=5000")
         prepare(self.engine)
 
-        self._queue: queue.Queue = queue.Queue()
+        self._queue: queue.Queue = queue.Queue(maxsize=WRITE_QUEUE_MAX)
         self._stop = threading.Event()
         self._closed = False
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -59,7 +72,7 @@ class MonitorWriter:
 
     def write(self, obj) -> None:
         """Enqueue a model instance; never blocks the caller."""
-        self._queue.put((obj, False))
+        enqueue_drop_oldest(self._queue, (obj, False), "monitor")
 
     def write_upsert(self, obj) -> None:
         """Enqueue a one-row-per-key model (e.g. Contract) as an upsert.
@@ -68,11 +81,7 @@ class MonitorWriter:
         later write for the same key updates the existing row instead of
         inserting a duplicate.
         """
-        self._queue.put((obj, True))
-
-    def write_position_live(self, **kwargs) -> None:
-        """3 秒更新最新持仓行的 pnl/pnl_mtm，不新增历史行。"""
-        self._queue.put((PositionLive(**kwargs), False))
+        enqueue_drop_oldest(self._queue, (obj, True), "monitor")
 
     def _loop(self) -> None:
         session_factory = sessionmaker(bind=self.engine)
@@ -90,54 +99,41 @@ class MonitorWriter:
                         batch.append(self._queue.get_nowait())
                     except queue.Empty:
                         break
-                try:
-                    for obj, upsert in batch:
-                        if isinstance(obj, PositionLive):
-                            latest_id = (
-                                select(func.max(Position.id))
-                                .where(
-                                    Position.account == obj.account,
-                                    Position.strategy == obj.strategy,
-                                    Position.vt_symbol == obj.vt_symbol,
-                                )
-                                .scalar_subquery()
-                            )
-                            result = session.execute(
-                                update(Position)
-                                .where(Position.id == latest_id)
-                                .values(
-                                    direction=obj.direction,
-                                    volume=obj.volume,
-                                    avg_price=obj.avg_price,
-                                    pnl=obj.pnl,
-                                    pnl_mtm=obj.pnl_mtm,
-                                    trading_day=obj.trading_day,
-                                    snapshot_time=obj.snapshot_time,
-                                )
-                            )
-                            if result.rowcount == 0:
-                                session.add(
-                                    Position(
-                                        account=obj.account,
-                                        strategy=obj.strategy,
-                                        vt_symbol=obj.vt_symbol,
-                                        direction=obj.direction,
-                                        volume=obj.volume,
-                                        avg_price=obj.avg_price,
-                                        pnl=obj.pnl,
-                                        pnl_mtm=obj.pnl_mtm,
-                                        trading_day=obj.trading_day,
-                                        snapshot_time=obj.snapshot_time,
-                                    )
-                                )
-                        elif upsert:
-                            session.merge(obj)
-                        else:
-                            session.add(obj)
-                    session.commit()
-                except Exception as exc:
-                    session.rollback()
-                    logger.error("monitor write failed: %s", exc)
+                self._commit(session, batch)
+
+    @staticmethod
+    def _commit(session, batch) -> None:
+        """整批提交；失败就逐行重试（一条坏行不能带走其余审计流水）。"""
+        try:
+            for obj, mode in batch:
+                if mode:
+                    session.merge(obj)
+                else:
+                    session.add(obj)
+            session.commit()
+            return
+        except Exception as exc:
+            session.rollback()
+            logger.error(
+                "monitor 整批写入失败（%d 行）：%s，改为逐行重试", len(batch), exc
+            )
+
+        lost = 0
+        for obj, mode in batch:
+            try:
+                if mode:
+                    session.merge(obj)
+                else:
+                    session.add(obj)
+                session.commit()
+            except Exception as exc:
+                session.rollback()
+                lost += 1
+                logger.error(
+                    "monitor 单行写入失败，已跳过（%s）：%s", type(obj).__name__, exc
+                )
+        if lost:
+            logger.error("monitor 本批 %d 行里有 %d 行写失败", len(batch), lost)
 
     def close(self, timeout: float = 10.0) -> None:
         """退出前把队列里的行尽量写完，再关引擎（最多等 timeout 秒）。"""

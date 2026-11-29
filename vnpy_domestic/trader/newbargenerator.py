@@ -60,6 +60,15 @@ class MyBarGenerator(_BarGenerator):
         kline_writer=None,
     ):
         super().__init__(on_bar, window, on_window_bar, interval, daily_end)
+        if window:
+            # 这个类重写了 update_tick 只做 1 分钟合成（竞价校正 / 时段过滤 /
+            # 跨段成交量），没有走父类的窗口聚合。原来 window>0 时窗口 bar
+            # 永远不会产出，而且不报错——实盘上等于策略静默失明。
+            raise ValueError(
+                "MyBarGenerator 目前只支持 window=0（1 分钟合成）；"
+                "需要 5/15 分钟窗口请在策略里自己用 BarGenerator(on_bar, window, "
+                "on_window_bar) 或者另写一个子类。"
+            )
         self.enable_trading_filter: bool = enable_trading_filter
         self.kline_writer = kline_writer      # optional callback(BarData) for Kline 落库
 
@@ -69,6 +78,12 @@ class MyBarGenerator(_BarGenerator):
 
         if not tick.last_price:
             return
+
+        # 换月：合约变了，旧 bar 必须立刻收尾。
+        # 否则新合约的第一笔 tick 会并进旧合约的 bar（symbol 还是旧的、价格是新的），
+        # 指标和落库 K 线会一起被污染。
+        if self.bar is not None and self.bar.symbol != tick.symbol:
+            self.reset()
 
         if self.enable_trading_filter and is_auction_time(tick.symbol, tick.datetime):
             new_dt = get_auction_session_start(tick.symbol, tick.datetime)
@@ -128,6 +143,20 @@ class MyBarGenerator(_BarGenerator):
                 self.bar.turnover += delta_turnover
 
         self.last_tick = tick
+
+    def reset(self) -> None:
+        """收尾当前 bar 并清空状态（换月切合约时调用）。
+
+        成交量基准 `last_tick` 必须一起丢掉：新旧合约的累计 Volume 不能相减。
+        """
+        if self.bar is not None:
+            self.bar.datetime = self.bar.datetime.replace(second=0, microsecond=0)
+            self.on_bar(self.bar)
+            if self.kline_writer:
+                self.kline_writer(self.bar)
+        self.bar = None
+        self.window_bar = None
+        self.last_tick = None
 
     def _first_tick_delta(self, tick: TickData) -> tuple[float, float]:
         """进程重启后第一笔 tick 的成交量增量（不是整份累计量）。

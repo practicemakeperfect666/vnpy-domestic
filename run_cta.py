@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 import time as time_mod
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import time as dtime
 from pathlib import Path
 from time import sleep
@@ -61,23 +61,23 @@ MIDNIGHT_END = dtime(2, 45)  # 跨零点夜盘延续截止（NIGHT_CROSS_MIDNIGH
 
 
 def check_trading_period() -> bool:
-    """检查当前是否在交易时段内（周六周日不交易；凌晨归前一交易日）"""
-    now = datetime.now()
-    weekday = now.weekday()
-    t = now.time()
+    """检查当前是否在交易时段内（周六周日不交易；凌晨归前一交易日）
 
-    if NIGHT_CROSS_MIDNIGHT:
-        # 凌晨为前一交易日夜盘延续，只有周二~周六凌晨才有（周一凌晨、周日无盘）
-        if t <= MIDNIGHT_END:
-            return 1 <= weekday <= 5
-        if weekday >= 5:
-            return False
-        return (DAY_START <= t <= DAY_END) or (t >= NIGHT_START)
+    具体规则在 `domain.sessions.in_trading_session`（纯函数、可单测）：
+    周末/节假日不跑，节前最后一个交易日晚上没有夜盘，凌晨段按前一晚那场夜盘判断。
+    没有交易日历时退回"只跳周末"的老行为。
+    """
+    from vnpy_domestic.domain import sessions
 
-    # 夜盘不跨零点：周六周日全天不跑
-    if weekday >= 5:
-        return False
-    return (DAY_START <= t <= DAY_END) or (NIGHT_START <= t <= NIGHT_END)
+    return sessions.in_trading_session(
+        datetime.now(),
+        day_start=DAY_START,
+        day_end=DAY_END,
+        night_start=NIGHT_START,
+        night_end=NIGHT_END,
+        night_cross_midnight=NIGHT_CROSS_MIDNIGHT,
+        midnight_end=MIDNIGHT_END,
+    )
 
 
 def _load_secrets() -> dict:
@@ -124,6 +124,60 @@ def load_ctp_setting() -> dict:
     }
 
 
+def _patch_ctp_push_handlers() -> None:
+    """给 vnpy_ctp 打两处补丁：推送回调加 try/except、下单加全局锁。
+
+    推送回调：`onRtnOrder` 用 `symbol_contract_map[symbol]`、`onRtnTrade` 用
+    `sysid_orderid_map[OrderSysID]`，都是直接下标。如果合约还没缓存、或者
+    先丢了 OnRtnOrder（sysid 没映射），回调里就会 KeyError —— 异常抛进 CTP
+    的 C++ 回调线程，表现就是“没有回报”，严重时整个进程消失。包一层只记日志。
+
+    下单：`CtpTdApi.send_order()` 里 `self.order_ref += 1` 是**非原子**的
+    （先读、再加、再写）。多实例并发移仓时会有多条线程同时下单，可能拿到
+    同一个 OrderRef —— CTP 会拒单，更糟的是 vnpy 用
+    `frontid_sessionid_orderref` 做 orderid，重复就会串单。
+    这里给它套一把模块级锁，把发单串行化（一次 ReqOrderInsert 是微秒级，
+    对并发度影响可以忽略）。
+    """
+    try:
+        from vnpy_ctp.gateway.ctp_gateway import CtpTdApi
+    except Exception:
+        return
+
+    for name in ("onRtnOrder", "onRtnTrade"):
+        original = getattr(CtpTdApi, name, None)
+        if original is None or getattr(original, "_dsh_guarded", False):
+            continue
+
+        def make(fn, fname):
+            def wrapper(self, data, *args, **kwargs):
+                try:
+                    return fn(self, data, *args, **kwargs)
+                except Exception as exc:      # noqa: BLE001
+                    try:
+                        self.gateway.write_log(
+                            f"CTP 推送处理异常（{fname}）：{exc}，已忽略"
+                        )
+                    except Exception:
+                        pass
+
+            wrapper._dsh_guarded = True
+            return wrapper
+
+        setattr(CtpTdApi, name, make(original, name))
+
+    original_send = getattr(CtpTdApi, "send_order", None)
+    if original_send is not None and not getattr(original_send, "_dsh_locked", False):
+        _ctp_send_lock = threading.Lock()
+
+        def locked_send_order(self, req, *args, **kwargs):
+            with _ctp_send_lock:
+                return original_send(self, req, *args, **kwargs)
+
+        locked_send_order._dsh_locked = True
+        CtpTdApi.send_order = locked_send_order
+
+
 def _rollover_alert(text: str, notify=None) -> None:
     """换月表相关的失败提醒：优先走 notify，失败就只记日志，绝不影响交易。
 
@@ -140,8 +194,59 @@ def _rollover_alert(text: str, notify=None) -> None:
         logger.error(f"换月表提醒发送失败：{exc}")
 
 
+def _notify_holiday_once(notify, sent_day: str) -> str:
+    """节假日前的"接下来休市"通知；返回已通知的日期。
+
+    判据：今天是交易日、且**今晚没有夜盘**（= 明天起休市，周末不算）。
+    这条与进程启停共用 `calendar.has_night_session`，所以口径不会打架。
+    没有交易日历时 has_night_session 一律返回 True，这里就永不误报。
+    """
+    now = datetime.now()
+    today = now.date()
+    if now.hour < 15 or sent_day == today.isoformat():
+        return sent_day
+
+    marker = Path.cwd() / ".vntrader" / ".holiday_notice"
+    try:
+        if marker.read_text(encoding="utf-8").strip() == today.isoformat():
+            return today.isoformat()        # 今天已经发过（父进程重启也不重发）
+    except OSError:
+        pass
+
+    try:
+        from vnpy_domestic.domain import calendar as cal
+
+        if not cal.is_trading_day(today) or cal.has_night_session(today):
+            return sent_day                 # 今晚有夜盘 / 今天不开市 → 不是休市前夜
+        nxt = cal.next_trading_day(today + timedelta(days=1))
+    except Exception as exc:
+        logger.warning(f"休市通知跳过（日历不可用）：{exc}")
+        return sent_day
+
+    days_off = (nxt - today).days - 1
+    try:
+        notify.send_text(
+            f"🏖 接下来休市\n"
+            f"  最后交易日: {today}\n"
+            f"  休市: {today + timedelta(days=1)} ~ {nxt - timedelta(days=1)}"
+            f"（{days_off} 个自然日）\n"
+            f"  恢复交易: {nxt}\n"
+            f"  今晚没有夜盘；持仓按当前状态保留，节后照常记账"
+        )
+    except Exception as exc:
+        logger.error(f"休市通知发送失败：{exc}")
+        return sent_day
+
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(today.isoformat(), encoding="utf-8")
+    except OSError as exc:
+        logger.warning(f"休市通知标记写入失败（通知已发出）：{exc}")
+    return today.isoformat()
+
+
 def _rollover_watchdog(notify=None) -> None:
-    """每个交易日 17:30：直接跑 rollover_daily.py，把复权表推进到最新交易日。
+    """每个交易日 17:30：直接跑 vnpy_domestic.rollover.daily，把复权表推进到最新交易日。
 
     两个坑，这里都修掉了：
     1. **必须跑在父进程**：子进程 15:01 收盘就退出，17:30 时它早没了；
@@ -152,10 +257,9 @@ def _rollover_watchdog(notify=None) -> None:
     """
     repo = Path(__file__).resolve().parent
     py = sys.executable
-    daily = repo / "scripts" / "rollover_daily.py"
-    if not daily.exists():
-        logger.warning("换月表守护：scripts 下缺 rollover_daily.py，跳过")
-        return
+    # 用 -m 形式调包内模块，不再依赖 scripts/ 下的壳文件。
+    # 子进程的 cwd 是账户目录，所以要显式把仓库根塞进 PYTHONPATH。
+    child_env = {**os.environ, "PYTHONPATH": str(repo)}
 
     run_at = (17, 30)
     # 完成标记：**同一天只跑一次，跨进程重启也生效**。
@@ -180,7 +284,10 @@ def _rollover_watchdog(notify=None) -> None:
                 logger.info("换月表：开始收盘后更新（内部先查主力再增量写表）")
                 started = time_mod.time()
                 # cwd 用账户目录：脚本据此选 cta_strategy_setting.json 和 secrets.yaml
-                rc = subprocess.call([py, str(daily)], cwd=os.getcwd())
+                rc = subprocess.call(
+                    [py, "-m", "vnpy_domestic.rollover.daily"],
+                    cwd=os.getcwd(), env=child_env,
+                )
                 logger.info(
                     f"换月表：更新结束 rc={rc}，"
                     f"用时 {time_mod.time() - started:.0f}s"
@@ -192,11 +299,12 @@ def _rollover_watchdog(notify=None) -> None:
                     except OSError as exc:
                         logger.warning(f"换月表：写完成标记失败（不影响本次更新）：{exc}")
                 else:
-                    # 兜底：万一 rollover_daily.py 自己没发出去（崩溃/没配 webhook）
+                    # 兜底：万一 daily 自己没发出去（崩溃/没配 webhook）
                     _rollover_alert(notify=notify, text=
                         f"🚨 换月复权表更新失败（退出码 {rc}）\n"
                         f"  交易品种的复权因子可能已过期\n"
-                        f"  日志：{repo / 'scripts' / 'logs'}"
+                        f"  日志：monitor.db 的 logs 表（account=rollover）"
+                        f"、或账户目录 .vntrader/log/vt_YYYYMMDD.log"
                     )
         except Exception as exc:
             logger.error(f"换月表守护线程异常：{exc}")
@@ -215,6 +323,20 @@ def _wait_or_stop(seconds: float, child_conn) -> bool:
             except EOFError:
                 return True
     return False
+
+
+def _safe(label: str, fn):
+    """执行退出收尾的一步，失败只记日志。
+
+    退出路径上的每一步都可能抛异常（通知队列满了、库被锁、策略状态不一致）。
+    不兜底的话，前一步失败会让后面的「撤挂单 / 标记挂单失效」全部跳过 ——
+    进程死了、挂单还留在柜台上，这是实盘里最贵的一种失败。
+    """
+    try:
+        return fn()
+    except Exception as exc:
+        logger.error(f"{label}失败：{exc}")
+        return None
 
 
 def run_child(child_conn=None) -> None:
@@ -251,18 +373,60 @@ def run_child(child_conn=None) -> None:
     event_engine.register(EVENT_CTA_LOG, log_engine.process_log_event)
     logger.info("注册日志事件监听")
 
+    _patch_ctp_push_handlers()
     main_engine.connect(ctp_setting, "CTP")
     logger.info("连接CTP接口")
 
-    logger.info("等待CTP连接和数据加载...")
-    if _wait_or_stop(40, child_conn):
-        logger.info("启动阶段收到停止（等待 CTP 时），退出")
+    try:
+        min_contracts = int(os.getenv("CTP_MIN_CONTRACTS", "1000"))
+    except ValueError:
+        min_contracts = 1000
+    logger.info(
+        f"等待CTP连接和数据加载（直到合约数 >= {min_contracts}，最多 120 秒）..."
+    )
+    ready = False
+    last_count = 0
+    deadline = time_mod.time() + 120
+    while time_mod.time() < deadline:
+        if _wait_or_stop(1.0, child_conn):
+            logger.info("启动阶段收到停止（等待 CTP 时），退出")
+            try:
+                main_engine.close()
+            except Exception as exc:
+                logger.error(f"启动阶段关闭主引擎失败：{exc}")
+            notify.close()
+            sys.exit(0)
         try:
-            main_engine.close()
-        except Exception as exc:
-            logger.error(f"启动阶段关闭主引擎失败：{exc}")
-        notify.close()
-        sys.exit(0)
+            contracts = main_engine.get_all_contracts()
+        except Exception:
+            contracts = []
+        last_count = len(contracts)
+        # 关键：合约查询完成前，vnpy_ctp 会把所有委托/成交回报缓存起来不处理
+        # （onRtnOrder / onRtnTrade 开头都有 contract_inited 判断），
+        # 这时下单就会“没有回报”。必须等 contract_inited 变 True。
+        contract_inited = False
+        try:
+            gateway = main_engine.get_gateway("CTP")
+            td_api = getattr(gateway, "td_api", None)
+            contract_inited = bool(getattr(td_api, "contract_inited", False))
+        except Exception:
+            contract_inited = False
+        if contract_inited and last_count >= min_contracts:
+            ready = True
+            logger.info(f"CTP 合约查询完成（{last_count} 个合约）")
+            break
+    if not ready and last_count:
+        logger.warning(
+            f"合约数未达阈值（{last_count}/{min_contracts}），继续启动；"
+            f"合约缺失的策略会登记补订阅"
+        )
+    if not ready:
+        # 结算确认慢的时候 simnow 会超过 1 分钟才推合约。这里不再直接往下走
+        # 而让引擎的补订阅兜底：订阅失败记进 _pending_subs，合约到了自动补。
+        logger.error(
+            "等待 CTP 合约超时（120 秒）：策略此刻订阅会失败，"
+            "引擎会在合约到达后自动补订阅"
+        )
 
     # 修复 vnpy 空/损坏 JSON 文件导致崩溃的 bug（size==0 或 json 解析失败都重置）
     for filename in ("cta_strategy_setting.json", "cta_strategy_data.json"):
@@ -384,6 +548,14 @@ def run_child(child_conn=None) -> None:
                 except Exception as exc:
                     logger.error(f"应急发送当日盈亏汇总失败：{exc}")
                 try:
+                    cta_engine.send_position_reconciliation()
+                except Exception as exc:
+                    logger.error(f"应急收盘持仓对账失败：{exc}")
+                try:
+                    cta_engine.write_ctp_history()
+                except Exception as exc:
+                    logger.error(f"应急写 CTP 历史快照失败：{exc}")
+                try:
                     cta_engine.stop_all_strategies()
                 except Exception as exc:
                     logger.error(f"应急停止策略失败：{exc}")
@@ -413,31 +585,39 @@ def run_child(child_conn=None) -> None:
     except KeyboardInterrupt:
         logger.info("收到中断信号")
 
-    logger.info("发送当日盈亏汇总...")
-    cta_engine.send_daily_pl_summary()
+    # ── 退出收尾：每一步都必须独立兜底 ──────────────────────────────
+    # 这里的顺序就是"最后能做的事"的优先级：先留痕（盈亏/对账/历史），
+    # 再落库归零，然后**撤挂单**、标记挂单失效，最后关引擎。
+    # 任何一步抛异常都不能跳过后面的步骤 —— 否则进程死了、挂单还在柜台上。
+    _safe("发送当日盈亏汇总", cta_engine.send_daily_pl_summary)
+
+    # 日盘收盘后对账：CTP 实际持仓 vs 策略账本；夜盘/盘中退出由方法内部时间门控跳过
+    _safe("收盘持仓对账", cta_engine.send_position_reconciliation)
+
+    # 退出前强制留一条 CTP 账户/持仓历史（不依赖 15 分钟节流）
+    _safe("写 CTP 历史快照", cta_engine.write_ctp_history)
 
     # 每次退出都落库并归零累计盈亏：同一交易日的多段（夜盘 23:05 + 次日日盘
     # 15:01）会累加到 daily_pnl 的同一行，不会拆成两行；盘中手动停止也会写当天
     # 那一行并归零，不会串到下一个交易日。
-    logger.info("落库并归零累计盈亏...")
-    cta_engine.reset_daily_pl()
+    _safe("落库并归零累计盈亏", cta_engine.reset_daily_pl)
 
-    logger.info("停止所有策略（撤挂单）...")
-    cta_engine.stop_all_strategies()
+    _safe("停止所有策略（撤挂单）", cta_engine.stop_all_strategies)
 
     # 进程即将退出：本账户所有非终态委托都不可能再由本进程管理。
     # 先给撤单回报 1 秒落库，再把 SUBMITTING/NOTTRADED/PARTTRADED 统一标记为已撤销
     # （只改本账户，避免实盘/模拟盘互相覆盖）。
-    sleep(1)
     logger.info("标记未成交挂单失效...")
-    cta_engine._mark_stale_orders()
+    sleep(1)                       # 给撤单回报 1 秒落库
+    _safe("标记挂单失效", cta_engine._mark_stale_orders)
+
     # 通知已改为异步队列：退出前先把引擎那条（日报/成交）和子进程这条都发完
-    cta_engine.notify.close()
-    notify.send_shutdown_notification()
-    notify.close()
+    _safe("关闭引擎通知队列", cta_engine.notify.close)
+    _safe("发送关机通知", notify.send_shutdown_notification)
+    _safe("关闭子进程通知队列", notify.close)
 
     logger.info("关闭主引擎...")
-    main_engine.close()
+    _safe("关闭主引擎", main_engine.close)
     logger.info("子进程正常退出")
     sys.exit(0)
 
@@ -464,6 +644,14 @@ def _write_manual_stop(value: bool) -> None:
 
 def run_parent() -> None:
     """父进程：按交易时段启停子进程，崩溃自动重启"""
+    # Linux 默认 fork：子进程会继承父进程的线程（飞书控制/换月守护）和 loguru 文件句柄，
+    # 两个进程写同一个 vt_*.log 会串行化甚至混杂。Windows 本来就是 spawn，这里显式对齐，
+    # 保证"开发机怎么跑，服务器就怎么跑"。（run_child 在模块级、有 __main__ 守卫，spawn 可用）
+    if sys.platform != "win32":
+        try:
+            multiprocessing.set_start_method("spawn", force=True)
+        except RuntimeError:
+            pass    # 已经被设置过（例如被别的入口先设了），不覆盖
     print("=" * 60)
     print("启动CTA策略守护父进程")
     print("策略配置将由CTA引擎自动加载")
@@ -623,9 +811,19 @@ def run_parent() -> None:
             return f"重启已完成 (PID {child_process.pid})"
         return "重启已完成（非交易时段，子进程未启动）"
 
+    # 休市通知的状态：当天已发过的日期、上次检查的分钟
+    holiday_sent_day = ""
+    last_holiday_check = ""
+
     while True:
         try:
             trading = check_trading_period()
+
+            # ── 节假日前推一条"接下来休市"（每分钟最多检查一次）──
+            stamp = datetime.now().strftime("%Y%m%d%H%M")
+            if stamp != last_holiday_check:
+                last_holiday_check = stamp
+                holiday_sent_day = _notify_holiday_once(notify, holiday_sent_day)
 
             # ── 处理飞书控制指令（do=执行 / say=只回复提示）──
             if feishu.get("app_id"):
@@ -671,7 +869,20 @@ def run_parent() -> None:
                         print("⚠️ 子进程未自动退出，强制终止...")
                         child_process.terminate()
                         child_process.join(timeout=5)
-                    child_process = None
+                        if child_process.is_alive():
+                            # terminate 无效（卡在 CTP 回调/磁盘 IO）→ kill，
+                            # 绝不能让卡死的子进程变成孤儿：下个时段会再起一个，
+                            # 两个进程会同时连 CTP、同时写同一个 monitor.db。
+                            print("⚠️ terminate 无效，强制 kill...", flush=True)
+                            child_process.kill()
+                            child_process.join(timeout=5)
+                    if child_process and child_process.is_alive():
+                        # 仍然没死：保留句柄，下一轮继续处理，不能再起第二个进程
+                        print(
+                            "❌ 子进程仍未退出，保留句柄等待下一轮重试", flush=True
+                        )
+                    else:
+                        child_process = None
 
             if child_process is not None and not child_process.is_alive():
                 print("⚠️ 子进程意外退出")

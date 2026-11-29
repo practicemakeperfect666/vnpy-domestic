@@ -80,6 +80,15 @@ def send_manual(host, strategy, vt_symbol: str, direction: Direction,
         host.orderid_strategy_map[vt_orderid] = strategy
         host.strategy_orderid_map[strategy.strategy_name].add(vt_orderid)
         host.order_send_times[vt_orderid] = datetime.now()
+        # 移仓单绕过了 CtaEngine.send_order，这里补记盘口基准（滑点要用）
+        capture = getattr(host, "_capture_order_ref", None)
+        if capture is not None:
+            capture(vt_orderid, vt_symbol, direction)
+        # 标记为“移仓腿”：成交回报里不能拿它加减 strategy.pos
+        # （pos 的语义是“当前绑定合约的净持仓”，由切换时统一设为 ±qty）
+        rollover_ids = getattr(host, "_rollover_orderids", None)
+        if rollover_ids is not None:
+            rollover_ids.add(vt_orderid)
     return vt_orderid
 
 
@@ -130,28 +139,36 @@ def order_trades(oms, vt_orderid: str | None, fallback_price: float,
 
 
 def finish_order(oms, wait, vt_orderid: str | None, expect: float,
-                 timeout: float = 3.0, log=_noop) -> tuple[float, bool]:
+                 timeout: float = 10.0, log=_noop) -> tuple[float, bool]:
     """等成交；不足 expect 手就撤掉剩余并等终态。
 
     返回 ``(实际成交量, 委托是否已到终态)``。`wait` 由调用方注入（引擎传
-    `self._wait_traded`），这样测试可以替换轮询实现而不必真等 3 秒。
+    `self._wait_traded`），这样测试可以替换轮询实现而不必真等。
+
+    超时默认 10 秒是**给挂单的成交窗口**，不是网络延迟：成交回报本身是秒级的，
+    真正的风险是“挂单挂上去不一定成交”。所以超时后的撤单必须按实际成交量推进
+    ——撤单回报到之前仍可能成交，把“没成交完”当成“没成交”会凭空制造单腿敞口。
     """
     if not vt_orderid:
         return 0.0, False
     if wait([vt_orderid], expect, timeout):
         return order_filled(oms, vt_orderid), True
 
-    order = oms.get_order(vt_orderid)
-    if order is not None and order.is_active():
+    # 没等够：撤剩余，并给撤单回报留够时间（撤单前可能已成交，按实际量结算）
+    for attempt in range(2):
+        order = oms.get_order(vt_orderid)
+        if order is None or not order.is_active():
+            break
         try:
             # 必须用 order.orderid（不带 "CTP." 前缀）：CTP 网关撤单会
             # int(req.orderid.split("_")[0])，传 vt_orderid 直接 ValueError。
             req = order.create_cancel_request()
             oms.cancel_order(req, order.gateway_name)
-            log(f"移仓委托超时，已撤剩余：{vt_orderid}")
+            log(f"移仓委托超时，第 {attempt + 1} 次撤单：{vt_orderid}")
         except Exception as exc:
             log(f"移仓委托撤单异常：{vt_orderid} {exc}")
-        wait([vt_orderid], 0, 2.0)
+        if wait([vt_orderid], 0, 6.0):
+            break
 
     order = oms.get_order(vt_orderid)
     filled = float(order.traded or 0.0) if order else 0.0

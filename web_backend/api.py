@@ -10,28 +10,40 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import func, inspect, select
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.orm import Session
 
 from vnpy_domestic.domain import calendar
+from vnpy_domestic.monitor.market_models import Kline
 from vnpy_domestic.monitor.models import (
-    Account,
-    AccountIntradayPnl,
-    AccountPosition,
-    ApiStrategyLatest,
+    AccountHistory,
+    AccountPositionHistory,
     Contract,
     DailyPnl,
-    Kline,
     Log,
     Order,
-    Position,
-    StrategyIntraday,
-    SystemMetric,
+    StrategyHistory,
     Trade,
     TradeRound,
 )
+from vnpy_domestic.monitor.realtime_models import (
+    RtAccount,
+    RtAccountPosition,
+    RtPosition,
+    RtStrategy,
+    RtSystem,
+)
 
-from .db import DB_PATH, engine, get_db, schema_version
+from .db import (
+    DB_PATH,
+    engine,
+    get_db,
+    get_market_db,
+    get_realtime_db,
+    realtime_schema_version,
+    schema_version,
+)
+from .realtime_view import account_position_row, account_row, position_row, strategy_row
 from .klines import INTERVAL_MINUTES, aggregate
 
 router = APIRouter(prefix="/api")
@@ -92,134 +104,338 @@ def _current_trading_day() -> str:
 
 
 @router.get("/account/latest")
-def account_latest(account: str | None = None, db: Session = Depends(get_db)):
-    maxid = (
-        select(func.max(Account.id).label("mid"))
-        .group_by(Account.account)
-        .subquery()
-    )
-    stmt = select(Account).join(maxid, Account.id == maxid.c.mid)
+def account_latest(
+    account: str | None = None, db: Session = Depends(get_realtime_db)
+):
+    stmt = select(RtAccount).order_by(RtAccount.account)
     if account:
-        stmt = stmt.where(Account.account == account)
-    rows = db.scalars(stmt).all()
-
-    # 当日已实现 = 引擎写的 account_intraday_pnl 最新一行（逐日盯市口径，
-    # 与飞书日报一致；重启续算由引擎 _restore_today_realized 负责）
-    intraday_maxid = (
-        select(func.max(AccountIntradayPnl.id).label("mid"))
-        .group_by(AccountIntradayPnl.account)
-        .subquery()
-    )
-    realized_map = {
-        row.account: (row.realized_pl or 0.0)
-        for row in db.scalars(
-            select(AccountIntradayPnl).join(
-                intraday_maxid, AccountIntradayPnl.id == intraday_maxid.c.mid
-            )
-        ).all()
-    }
-    result = []
-    for r in rows:
-        d = _to_dict(r)
-        d["realized_pl"] = round(realized_map.get(r.account, 0.0), 2)
-        result.append(d)
-    return result
+        stmt = stmt.where(RtAccount.account == account)
+    return [account_row(r) for r in db.scalars(stmt).all()]
 
 
 @router.get("/positions")
 def positions(
     account: str | None = None,
     strategy: str | None = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_realtime_db),
 ):
-    maxid = (
-        select(func.max(Position.id).label("mid"))
-        .group_by(Position.account, Position.strategy, Position.vt_symbol)
-        .subquery()
+    stmt = (
+        select(RtPosition)
+        .where(RtPosition.volume > 0)
+        .order_by(RtPosition.account, RtPosition.strategy, RtPosition.vt_symbol)
     )
-    stmt = select(Position).join(maxid, Position.id == maxid.c.mid)
     if account:
-        stmt = stmt.where(Position.account == account)
+        stmt = stmt.where(RtPosition.account == account)
     if strategy:
-        stmt = stmt.where(Position.strategy == strategy)
-    # volume=0 是平仓/换月后补的“已平仓”快照：按 (账户, 策略, 合约) 取最新一行
-    # 后再过滤，平仓后的 0 行才能盖掉之前的多头/空头行
-    return [_to_dict(r) for r in db.scalars(stmt).all() if r.volume > 0]
+        stmt = stmt.where(RtPosition.strategy == strategy)
+    return [position_row(r) for r in db.scalars(stmt).all()]
 
 
 @router.get("/account-positions")
 def account_positions(
     account: str | None = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_realtime_db),
 ):
-    # 每账户最新一次快照的完整持仓（当前 CTP 持仓，非累积历史）
-    latest_time = (
-        select(
-            AccountPosition.account,
-            func.max(AccountPosition.snapshot_time).label("t"),
-        )
-        .group_by(AccountPosition.account)
-        .subquery()
-    )
-    stmt = select(AccountPosition).join(
-        latest_time,
-        (AccountPosition.account == latest_time.c.account)
-        & (AccountPosition.snapshot_time == latest_time.c.t),
+    stmt = (
+        select(RtAccountPosition)
+        .where(RtAccountPosition.volume > 0)
+        .order_by(RtAccountPosition.account, RtAccountPosition.vt_symbol)
     )
     if account:
-        stmt = stmt.where(AccountPosition.account == account)
-    return [_to_dict(r) for r in db.scalars(stmt).all() if r.volume > 0]
+        stmt = stmt.where(RtAccountPosition.account == account)
+    return [account_position_row(r) for r in db.scalars(stmt).all()]
 
 
 @router.get("/account-intraday-pnl")
 def account_intraday_pnl(
     account: str | None = None,
+    db: Session = Depends(get_realtime_db),
+):
+    stmt = select(RtAccount).order_by(RtAccount.account)
+    if account:
+        stmt = stmt.where(RtAccount.account == account)
+    return [
+        {
+            "account": r.account,
+            "trading_day": r.trading_day,
+            "realized_pl": r.close_profit,
+            "floating_pl": r.position_profit,
+            "balance": r.balance,
+            "snapshot_time": r.update_time,
+        }
+        for r in db.scalars(stmt).all()
+    ]
+
+
+@router.get("/account-history")
+def account_history(
+    account: str | None = None,
+    days: int = 90,
     db: Session = Depends(get_db),
 ):
-    maxid = (
-        select(func.max(AccountIntradayPnl.id).label("mid"))
-        .group_by(AccountIntradayPnl.account)
-        .subquery()
+    """CTP 账户资金历史（15 分钟 + 进程退出时留档）。"""
+    days = max(1, min(days, 3650))
+    since = (
+        datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(days=days)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    stmt = (
+        select(AccountHistory)
+        .where(AccountHistory.snapshot_time >= since)
+        .order_by(AccountHistory.id)
     )
-    stmt = select(AccountIntradayPnl).join(maxid, AccountIntradayPnl.id == maxid.c.mid)
     if account:
-        stmt = stmt.where(AccountIntradayPnl.account == account)
-    # realized_pl 直接用引擎写入的逐日盯市值（与飞书日报同口径）
+        stmt = stmt.where(AccountHistory.account == account)
     return [_to_dict(r) for r in db.scalars(stmt).all()]
+
+
+@router.get("/account-position-history")
+def account_position_history(
+    account: str | None = None,
+    symbol: str | None = None,
+    days: int = 30,
+    db: Session = Depends(get_db),
+):
+    """CTP 账户持仓历史（15 分钟 + 进程退出时留档，含今/昨仓）。"""
+    days = max(1, min(days, 3650))
+    since = (
+        datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(days=days)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    stmt = (
+        select(AccountPositionHistory)
+        .where(AccountPositionHistory.snapshot_time >= since)
+        .order_by(AccountPositionHistory.id)
+    )
+    if account:
+        stmt = stmt.where(AccountPositionHistory.account == account)
+    if symbol:
+        stmt = stmt.where(AccountPositionHistory.vt_symbol == symbol)
+    return [_to_dict(r) for r in db.scalars(stmt).all()]
+
+
+@router.get("/account/daily_pnl")
+def account_daily_pnl(
+    account: str | None = None,
+    days: int = 365,
+    db: Session = Depends(get_db),
+):
+    """CTP 账户日频盈亏：只汇总 CTP 原始字段。
+
+    `pnl_day = close_profit + position_profit - commission`；不再用
+    equity 差/引擎已实现做二次推导。CTP 没给字段时返回 0，不造假。
+    """
+    days = max(1, min(days, 3650))
+    since = (
+        datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(days=days)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    stmt = (
+        select(AccountHistory)
+        .where(AccountHistory.snapshot_time >= since)
+        .order_by(AccountHistory.account, AccountHistory.trading_day, AccountHistory.id)
+    )
+    if account:
+        stmt = stmt.where(AccountHistory.account == account)
+    rows = db.scalars(stmt).all()
+
+    # 每个 (account, trading_day) 只取最后一条
+    per_day: dict[tuple[str, str], AccountHistory] = {}
+    for r in rows:
+        per_day[(r.account, r.trading_day)] = r
+
+    result = []
+    for (acct, day), r in sorted(per_day.items()):
+        position_profit = round(float(r.position_profit or 0.0), 2)
+        close_profit = round(float(r.close_profit or 0.0), 2)
+        commission = round(float(r.commission or 0.0), 2)
+        result.append(
+            {
+                "account": acct,
+                "trading_day": day,
+                "position_profit": position_profit,
+                "close_profit": close_profit,
+                "commission": commission,
+                "pnl_day": round(close_profit + position_profit - commission, 2),
+                "pnl_basis": "ctp",
+                "balance": round(r.balance, 2),
+                "snapshot_time": r.snapshot_time,
+            }
+        )
+    return result
+
+
+@router.get("/realtime/snapshot")
+def realtime_snapshot(db: Session = Depends(get_realtime_db)):
+    """实时库快照（与 WS 同结构，给新旧库切换期做对比）。
+
+    只读 realtime.db，不查 monitor.db，不 join 历史表。
+    """
+    accounts = db.scalars(select(RtAccount).order_by(RtAccount.account)).all()
+    account_positions = db.scalars(
+        select(RtAccountPosition).order_by(
+            RtAccountPosition.account, RtAccountPosition.vt_symbol
+        )
+    ).all()
+    positions = db.scalars(
+        select(RtPosition).order_by(
+            RtPosition.account, RtPosition.strategy, RtPosition.vt_symbol
+        )
+    ).all()
+    strategies = db.scalars(
+        select(RtStrategy).order_by(RtStrategy.account, RtStrategy.strategy)
+    ).all()
+    systems = db.scalars(select(RtSystem).order_by(RtSystem.account)).all()
+    return {
+        "schema_version": realtime_schema_version(),
+        # 与 ws.build_snapshot 用同一套映射（pnl / snapshot_time / symbol 等别名），
+        # 否则前端拿 REST 轮询和拿 WS 推送会看到两套字段名。
+        "accounts": [account_row(r) for r in accounts],
+        "positions": [
+            account_position_row(r) for r in account_positions if r.volume > 0
+        ],
+        "strategy_positions": [position_row(r) for r in positions if r.volume > 0],
+        "strategies": [strategy_row(r) for r in strategies],
+        "intraday_pnl": [
+            {
+                "account": r.account,
+                "trading_day": r.trading_day,
+                "realized_pl": r.close_profit,
+                "floating_pl": r.position_profit,
+                "balance": r.balance,
+                "snapshot_time": r.update_time,
+            }
+            for r in accounts
+        ],
+        "system": _to_dict(systems[0]) if systems else None,
+        "systems": [_to_dict(r) for r in systems],
+    }
+
+
+@router.get("/realtime/accounts")
+def realtime_accounts(
+    account: str | None = None,
+    db: Session = Depends(get_realtime_db),
+):
+    stmt = select(RtAccount).order_by(RtAccount.account)
+    if account:
+        stmt = stmt.where(RtAccount.account == account)
+    return [account_row(r) for r in db.scalars(stmt).all()]
+
+
+@router.get("/realtime/account-positions")
+def realtime_account_positions(
+    account: str | None = None,
+    include_flat: bool = False,
+    db: Session = Depends(get_realtime_db),
+):
+    stmt = select(RtAccountPosition).order_by(
+        RtAccountPosition.account, RtAccountPosition.vt_symbol
+    )
+    if account:
+        stmt = stmt.where(RtAccountPosition.account == account)
+    rows = db.scalars(stmt).all()
+    return [
+        account_position_row(r) for r in rows if include_flat or r.volume > 0
+    ]
+
+
+@router.get("/realtime/positions")
+def realtime_positions(
+    account: str | None = None,
+    strategy: str | None = None,
+    include_flat: bool = False,
+    db: Session = Depends(get_realtime_db),
+):
+    stmt = select(RtPosition).order_by(
+        RtPosition.account, RtPosition.strategy, RtPosition.vt_symbol
+    )
+    if account:
+        stmt = stmt.where(RtPosition.account == account)
+    if strategy:
+        stmt = stmt.where(RtPosition.strategy == strategy)
+    rows = db.scalars(stmt).all()
+    return [position_row(r) for r in rows if include_flat or r.volume > 0]
+
+
+@router.get("/realtime/strategies")
+def realtime_strategies(
+    account: str | None = None,
+    strategy: str | None = None,
+    db: Session = Depends(get_realtime_db),
+):
+    stmt = select(RtStrategy).order_by(RtStrategy.account, RtStrategy.strategy)
+    if account:
+        stmt = stmt.where(RtStrategy.account == account)
+    if strategy:
+        stmt = stmt.where(RtStrategy.strategy == strategy)
+    return [strategy_row(r) for r in db.scalars(stmt).all()]
+
+
+@router.get("/realtime/system")
+def realtime_system(
+    account: str | None = None,
+    db: Session = Depends(get_realtime_db),
+):
+    stmt = select(RtSystem).order_by(RtSystem.account)
+    if account:
+        stmt = stmt.where(RtSystem.account == account)
+    return [_to_dict(r) for r in db.scalars(stmt).all()]
+
+
+@router.get("/realtime/strategy-classes")
+def realtime_strategy_classes(
+    account: str | None = None,
+    db: Session = Depends(get_realtime_db),
+):
+    """按 class_name 聚合实例实时盈亏（不合并实盘/模拟盘）。"""
+    stmt = select(
+        RtStrategy.account,
+        RtStrategy.class_name,
+        func.count(RtStrategy.strategy).label("instances"),
+        func.sum(RtStrategy.floating_entry).label("floating_entry"),
+        func.sum(RtStrategy.floating_mtm).label("floating_mtm"),
+        func.sum(RtStrategy.realized_today_mtm).label("realized_today"),
+        func.sum(RtStrategy.pnl_today).label("pnl_today"),
+        func.sum(RtStrategy.realized_total_entry).label("realized_total"),
+        func.sum(RtStrategy.pnl_total_entry).label("pnl_total"),
+    ).group_by(RtStrategy.account, RtStrategy.class_name)
+    if account:
+        stmt = stmt.where(RtStrategy.account == account)
+    return [
+        {
+            "account": r.account,
+            "class_name": r.class_name,
+            "instances": r.instances,
+            "floating_entry": round(float(r.floating_entry or 0.0), 2),
+            "floating_mtm": round(float(r.floating_mtm or 0.0), 2),
+            "realized_today": round(float(r.realized_today or 0.0), 2),
+            "pnl_today": round(float(r.pnl_today or 0.0), 2),
+            "realized_total": round(float(r.realized_total or 0.0), 2),
+            "pnl_total": round(float(r.pnl_total or 0.0), 2),
+        }
+        for r in db.execute(stmt).all()
+    ]
 
 
 @router.get("/strategies")
 def strategies(
     account: str | None = None,
     strategy: str | None = None,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_realtime_db),
 ):
-    # 直接读物化表：每个 (account, strategy) 一行，主键直查（不再扫 strategy_status）
-    stmt = select(ApiStrategyLatest)
+    stmt = select(RtStrategy).order_by(RtStrategy.account, RtStrategy.strategy)
     if account:
-        stmt = stmt.where(ApiStrategyLatest.account == account)
+        stmt = stmt.where(RtStrategy.account == account)
     if strategy:
-        stmt = stmt.where(ApiStrategyLatest.strategy == strategy)
-    rows = db.scalars(stmt).all()
+        stmt = stmt.where(RtStrategy.strategy == strategy)
     result = []
-    for r in rows:
-        d = _to_dict(r)
-        d["name"] = _product_name(r.symbol)
-        realized = (
-            db.scalar(
-                select(func.sum(TradeRound.pnl)).where(
-                    TradeRound.account == r.account, TradeRound.strategy == r.strategy
-                )
-            )
-            or 0.0
+    for r in db.scalars(stmt).all():
+        d = strategy_row(r)
+        d["name"] = _product_name(r.vt_symbol)
+        # 旧前端仍看“已平仓(逐笔) + 逐笔浮盈”的累计
+        d["pnl"] = round(
+            float(d.get("realized_total_entry") or 0.0)
+            + float(d.get("floating_entry") or 0.0),
+            2,
         )
-        floating = d.get("pnl", 0.0) or 0.0
-        pnl_mtm = d.get("pnl_mtm", 0.0) or 0.0
-        d["pnl_entry"] = round(floating, 2)
-        d["pnl_mtm"] = round(pnl_mtm, 2)
-        d["realized_pnl"] = round(realized, 2)
-        # 兼容旧前端：pnl 仍是“已平仓(逐笔) + 逐笔浮盈”
-        d["pnl"] = round(realized + floating, 2)
         result.append(d)
     return result
 
@@ -234,7 +450,7 @@ def orders(
 ):
     maxid = (
         select(func.max(Order.id).label("mid"))
-        .group_by(Order.vt_orderid)
+        .group_by(Order.account, Order.vt_orderid)
         .subquery()
     )
     stmt = (
@@ -266,7 +482,9 @@ def order_stats(account: str | None = None, db: Session = Depends(get_db)):
     today = _current_trading_day()
 
     latest_id = (
-        select(func.max(Order.id).label("max_id")).group_by(Order.vt_orderid).subquery()
+        select(func.max(Order.id).label("max_id"))
+        .group_by(Order.account, Order.vt_orderid)
+        .subquery()
     )
     stmt = (
         select(Order.account, Order.status, Order.submit_time).join(
@@ -334,7 +552,9 @@ def orders_daily_freq(
     )
 
     latest_id = (
-        select(func.max(Order.id).label("max_id")).group_by(Order.vt_orderid).subquery()
+        select(func.max(Order.id).label("max_id"))
+        .group_by(Order.account, Order.vt_orderid)
+        .subquery()
     )
     stmt = (
         select(Order.submit_time, Order.account, Order.strategy, Order.status).join(
@@ -366,6 +586,47 @@ def orders_daily_freq(
     return result
 
 
+@router.get("/trades/slippage")
+def trades_slippage(
+    account: str | None = None, days: int = 30, db: Session = Depends(get_db)
+):
+    """按策略聚合滑点（单位：**跳**，按手数加权）。
+
+    slip_ticks = (成交价 − 发单瞬间对手价) / pricetick × 方向，正数=不利。
+    NULL 表示当时没抓到盘口（集合竞价/涨跌停/历史数据），不计入均值。
+    """
+    since = (
+        datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(days=days)
+    ).strftime("%Y-%m-%d")
+    sql = (
+        "SELECT strategy, COUNT(1) AS fills,"
+        " SUM(CASE WHEN slip_ticks IS NULL THEN 1 ELSE 0 END) AS no_ref,"
+        " SUM(CASE WHEN slip_ticks IS NOT NULL THEN volume ELSE 0 END) AS vol_ok,"
+        " SUM(slip_ticks * volume) AS ticks_vol"
+        " FROM trades WHERE substr(trade_time, 1, 10) >= :since"
+    )
+    params: dict = {"since": since}
+    if account:
+        sql += " AND account = :account"
+        params["account"] = account
+    sql += " GROUP BY strategy ORDER BY strategy"
+
+    out = []
+    for row in db.execute(text(sql), params).all():
+        vol = row[3] or 0.0
+        ticks = row[4] or 0.0
+        out.append(
+            {
+                "strategy": row[0],
+                "fills": row[1],
+                "no_ref": row[2],
+                "avg_ticks": round(ticks / vol, 2) if vol else None,
+                "tick_lots": round(ticks, 2),
+            }
+        )
+    return out
+
+
 @router.get("/trades")
 def trades(
     account: str | None = None,
@@ -387,73 +648,25 @@ def daily_pnl(
     strategy: str | None = None,
     db: Session = Depends(get_db),
 ):
+    """按交易日返回每日已实现盈亏。
+
+    一个交易日 = 前一晚夜盘 + 当日日盘；`pnl` 是 `realized_pl` 的别名，
+    供前端逐日柱状图统一取数。
+    """
     stmt = select(DailyPnl).order_by(DailyPnl.trading_day)
     if account:
         stmt = stmt.where(DailyPnl.account == account)
     if strategy:
         stmt = stmt.where(DailyPnl.strategy == strategy)
-    return [_to_dict(r) for r in db.scalars(stmt).all()]
 
-
-@router.get("/daily_mtm")
-def daily_mtm(
-    account: str | None = None,
-    strategy: str | None = None,
-    db: Session = Depends(get_db),
-):
-    """逐日盯市盈亏：每个策略每个交易日取最后一个 intraday 快照。
-
-    当日盈亏 = 当日权益 - 上一交易日权益。
-    权益 = 累计已实现 + 浮动，浮动以昨结算价为基准（引擎 pnl_mtm 口径），
-    所以这个差值就是逐日盯市盈亏，包含浮动部分。
-    """
-    day = func.substr(StrategyIntraday.snapshot_time, 1, 10).label("day")
-    last = (
-        select(
-            StrategyIntraday.account.label("account"),
-            StrategyIntraday.strategy.label("strategy"),
-            day,
-            func.max(StrategyIntraday.snapshot_time).label("ts"),
-        )
-        .group_by(StrategyIntraday.account, StrategyIntraday.strategy, day)
-        .subquery()
-    )
-    stmt = select(StrategyIntraday).join(
-        last,
-        (StrategyIntraday.account == last.c.account)
-        & (StrategyIntraday.strategy == last.c.strategy)
-        & (StrategyIntraday.snapshot_time == last.c.ts),
-    )
-    if account:
-        stmt = stmt.where(StrategyIntraday.account == account)
-    if strategy:
-        stmt = stmt.where(StrategyIntraday.strategy == strategy)
-
-    grouped = defaultdict(list)
+    result = []
     for r in db.scalars(stmt).all():
-        grouped[(r.account, r.strategy)].append(r)
-
-    out = []
-    for (acct, name), items in grouped.items():
-        items.sort(key=lambda r: r.snapshot_time or "")
-        prev = 0.0
-        for r in items:
-            equity = float(r.equity or 0.0)
-            out.append(
-                {
-                    "trading_day": (r.snapshot_time or "")[:10],
-                    "account": acct,
-                    "strategy": name,
-                    "symbol": r.symbol,
-                    "realized_pl": round(float(r.realized_pl or 0.0), 2),
-                    "floating_pl": round(float(r.floating_pl or 0.0), 2),
-                    "equity": round(equity, 2),
-                    "pnl": round(equity - prev, 2),
-                }
-            )
-            prev = equity
-    out.sort(key=lambda d: (d["trading_day"], d["account"], d["strategy"]))
-    return out
+        d = _to_dict(r)
+        # 前端 PnlChart 统一用 pnl 字段；daily_pnl 的 realized_pl 就是该交易日
+        # 已实现盈亏（夜盘 + 日盘），保留原字段并额外给一个别名。
+        d["pnl"] = round(float(r.realized_pl or 0.0), 2)
+        result.append(d)
+    return result
 
 
 @router.get("/logs")
@@ -467,8 +680,12 @@ def logs(
 
 
 @router.get("/system/latest")
-def system_latest(db: Session = Depends(get_db)):
-    stmt = select(SystemMetric).order_by(SystemMetric.id.desc()).limit(1)
+def system_latest(
+    account: str | None = None, db: Session = Depends(get_realtime_db)
+):
+    stmt = select(RtSystem).order_by(RtSystem.account)
+    if account:
+        stmt = stmt.where(RtSystem.account == account)
     r = db.scalars(stmt).first()
     return _to_dict(r) if r else {}
 
@@ -507,7 +724,7 @@ def klines(
     account: str | None = None,
     interval: str = "1m",
     limit: int = 500,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_market_db),
 ):
     limit = max(1, min(limit, KLINES_MAX_LIMIT))
     if interval not in INTERVAL_MINUTES:
@@ -531,7 +748,7 @@ def klines(
 
 
 def _aggregate_account(rows, freq: str) -> list:
-    """Bucket Account snapshots by (account, day/15min), keep the last of each.
+    """Bucket AccountHistory snapshots by (account, day/15min), keep the last of each.
 
     Keying by account matters: without it, two accounts' snapshots in the same
     bucket collapse into one row and the equity / margin charts silently drop
@@ -540,7 +757,8 @@ def _aggregate_account(rows, freq: str) -> list:
     seen: dict = {}
     for r in rows:
         if freq == "daily":
-            bucket = r.snapshot_time[:10]
+            # AccountHistory 已带交易日（夜盘归下一交易日）
+            bucket = getattr(r, "trading_day", "") or r.snapshot_time[:10]
         else:
             dt = datetime.strptime(r.snapshot_time, "%Y-%m-%d %H:%M:%S")
             bucket = dt.replace(minute=dt.minute // 15 * 15, second=0).strftime(
@@ -567,15 +785,15 @@ def stats_summary(
     for r in rounds:
         groups[(r.account, r.strategy)].append(r)
 
-    # 账户权益（收益率分母）：每账户最新一条
+    # 账户权益（收益率分母）：CTP 历史最新一条
     maxid = (
-        select(func.max(Account.id).label("mid"))
-        .group_by(Account.account)
+        select(func.max(AccountHistory.id).label("mid"))
+        .group_by(AccountHistory.account)
         .subquery()
     )
     balances: dict = {}
     for b in db.scalars(
-        select(Account).join(maxid, Account.id == maxid.c.mid)
+        select(AccountHistory).join(maxid, AccountHistory.id == maxid.c.mid)
     ).all():
         balances[b.account] = b.balance
 
@@ -585,8 +803,8 @@ def stats_summary(
                 "rounds": 0,
                 "win_rate": 0,
                 "pnl": 0,
-                "profit_factor": 0,
-                "payoff_ratio": 0,
+                "profit_factor": None,
+                "payoff_ratio": None,
                 "avg_holding_seconds": 0,
                 "return_rate": 0,
             }
@@ -599,14 +817,16 @@ def stats_summary(
         total_pnl = round(sum(r.pnl for r in rs), 2)
         # profit_factor = 总盈利 / 总亏损；payoff_ratio = 平均盈利 / 平均亏损
         # （前端“盈亏比”展示的是后者，之前把两者混用了）
-        profit_factor = gross_win / gross_loss if gross_loss else (gross_win or 0.0)
-        payoff_ratio = avg_win / avg_loss if avg_loss else (avg_win or 0.0)
+        # 分母为 0（一笔亏损单都没有）时比率是无穷大，绝不能退回成金额：
+        # 之前返回 gross_win（元），前端会把 12345 当成“盈亏比 12345”。给 None。
+        profit_factor = round(gross_win / gross_loss, 2) if gross_loss > 0 else None
+        payoff_ratio = round(avg_win / avg_loss, 2) if avg_loss > 0 else None
         return {
             "rounds": len(rs),
             "win_rate": round(len(wins) / len(rs), 4),
             "pnl": total_pnl,
-            "profit_factor": round(profit_factor, 2),
-            "payoff_ratio": round(payoff_ratio, 2),
+            "profit_factor": profit_factor,
+            "payoff_ratio": payoff_ratio,
             "avg_holding_seconds": round(
                 sum(r.holding_seconds for r in rs) / len(rs), 2
             ),
@@ -650,10 +870,10 @@ def equity(
 ):
     if strategy:
         if freq == "intraday":
-            stmt = select(StrategyIntraday).order_by(StrategyIntraday.id)
+            stmt = select(StrategyHistory).order_by(StrategyHistory.id)
             if account:
-                stmt = stmt.where(StrategyIntraday.account == account)
-            stmt = stmt.where(StrategyIntraday.strategy == strategy)
+                stmt = stmt.where(StrategyHistory.account == account)
+            stmt = stmt.where(StrategyHistory.strategy == strategy)
             rows = db.scalars(stmt).all()
             return [
                 {
@@ -669,9 +889,12 @@ def equity(
             stmt = stmt.where(DailyPnl.account == account)
         stmt = stmt.where(DailyPnl.strategy == strategy)
         rows = db.scalars(stmt).all()
-        result, cum = [], 0.0
+        # 累计必须**按账户分开**：实盘和模拟盘可能跑同一个策略名，共用一个 cum
+        # 会把两个账户的盈亏加在一起，而每行又只标一个 account。
+        result, cum_by_account = [], {}
         for r in rows:
-            cum += r.realized_pl
+            cum = cum_by_account.get(r.account, 0.0) + r.realized_pl
+            cum_by_account[r.account] = cum
             result.append(
                 {
                     "trading_day": r.trading_day,
@@ -682,10 +905,10 @@ def equity(
             )
         return result
 
-    # 账户净值 = CTP 动态权益 balance（本身已含持仓盈亏，不能再加 pnl）
-    stmt = select(Account).order_by(Account.id)
+    # 账户净值 = CTP 历史快照 balance（不再用 3 秒 accounts）
+    stmt = select(AccountHistory).order_by(AccountHistory.id)
     if account:
-        stmt = stmt.where(Account.account == account)
+        stmt = stmt.where(AccountHistory.account == account)
     rows = db.scalars(stmt).all()
     return [
         {"trading_day": key, "account": r.account, "equity": r.balance}
@@ -699,9 +922,9 @@ def margin_series(
     freq: str = "daily",
     db: Session = Depends(get_db),
 ):
-    stmt = select(Account).order_by(Account.id)
+    stmt = select(AccountHistory).order_by(AccountHistory.id)
     if account:
-        stmt = stmt.where(Account.account == account)
+        stmt = stmt.where(AccountHistory.account == account)
     rows = db.scalars(stmt).all()
     return [
         {

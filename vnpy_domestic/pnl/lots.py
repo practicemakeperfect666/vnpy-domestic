@@ -21,17 +21,24 @@ def settle_close(
     today: str,
     close_price: float,
     direction_mult: float,
-    prev_settle: float = None,
+    prev_settle: float | None = None,
     is_limit: bool = False,
     with_details: bool = False,
+    vt_symbol: str | None = None,
 ):
     """按交易所规则从 lots 平掉 qty 手，原地修改 lots。
 
     with_details=False 返回已实现盈亏（点差，float）；
-    with_details=True 返回 (pl, details)，details=[(volume, entry_price, open_day, pair_pl, open_dt), ...]
+    with_details=True 返回 (pl, details)，
+    details=[(volume, entry_price, open_day, pair_pl, open_dt), ...]
 
-    lots: list of [volume, price, trading_day, open_datetime?]（可变批次，开仓时间序；第4项可选）
+    lots: list of [volume, price, trading_day, open_datetime?, vt_symbol?]
+        （可变批次，开仓时间序；第 4 项开仓时间、第 5 项所属合约都可选）
     direction_mult: 卖平多=1，买平空=-1
+    vt_symbol: 本次平仓的合约。传了它就会**跳过其它合约的批次**——换月时同一策略
+        的批次表里会同时存在新旧两个合约（先开新腿再平旧腿），CFFEX 的
+        “先平今仓”排序会正好先撞上新腿那批，不跳过就会把新合约的价格当成
+        旧合约的成本价，已实现盈亏和后续浮盈一起错。
 
     prev_settle: 隔日仓的逐日盯市成本基准（昨结算价）。None 时全部按开仓价算
     （累计盈亏口径）。传入时：返回的 pl 用逐日盯市口径（隔日仓=close-昨结算、
@@ -65,6 +72,9 @@ def settle_close(
             break
         b = lots[i]
         vol, price, _day = b[0], b[1], b[2]
+        # 只吃本合约的批次（老批次没有第 5 项 → 视为未知，照旧参与匹配）
+        if vt_symbol and len(b) > 4 and b[4] and b[4] != vt_symbol:
+            continue
         open_dt = b[3] if len(b) > 3 else None
         take = min(vol, remaining)
         # 逐日盯市：隔日仓成本=昨结算价(prev_settle)，当日仓=开仓价

@@ -79,8 +79,8 @@ def restore_today_realized(monitor, account: str, day: str, log) -> float:
     try:
         with monitor.engine.connect() as conn:
             row = conn.exec_driver_sql(
-                "SELECT realized_pl FROM account_intraday_pnl "
-                "WHERE account = ? AND trading_day = ? ORDER BY id DESC LIMIT 1",
+                "SELECT COALESCE(SUM(realized_pl), 0) FROM daily_pnl "
+                "WHERE account = ? AND trading_day = ?",
                 (account, day),
             ).fetchone()
     except Exception as exc:
@@ -119,6 +119,58 @@ def add_daily_pnl(monitor, day: str, strategy: str, account: str,
                 )
     except Exception as exc:
         log(f"写 daily_pnl 失败（{strategy} {day}）：{exc}")
+
+
+def daily_pnl_amounts(monitor, day: str, account: str, log) -> dict[str, float]:
+    """读取某交易日某账户已经落库的已实现盈亏：{strategy: amount}。
+
+    一个交易日的夜盘段和日盘段可能分两次写入 daily_pnl，日报在 15:01 汇总时
+    需要把“之前已落库的段”与“当前内存中尚未落库的段”相加，才是完整交易日。
+    """
+    if not monitor:
+        return {}
+    try:
+        with monitor.engine.connect() as conn:
+            rows = conn.exec_driver_sql(
+                "SELECT strategy, realized_pl FROM daily_pnl "
+                "WHERE trading_day = ? AND account = ? ORDER BY id DESC",
+                (day, account),
+            ).fetchall()
+    except Exception as exc:
+        log(f"读 daily_pnl 失败（{day}）：{exc}")
+        return {}
+
+    amounts: dict[str, float] = {}
+    for strategy, realized in rows:
+        # ORDER BY id DESC：每个策略只取最新一行，避免历史重复行被重复相加
+        amounts.setdefault(str(strategy), float(realized or 0.0))
+    return amounts
+
+
+def trade_round_totals(
+    monitor, account: str, day: str, log
+) -> tuple[dict[str, float], dict[str, float]]:
+    """返回 (累计逐笔已实现, 当日逐笔已实现)：{strategy: amount}。
+
+    `trade_rounds.pnl` 是开仓价口径、单位元；`trading_day` 是平仓交易日。
+    """
+    if not monitor:
+        return {}, {}
+    try:
+        with monitor.engine.connect() as conn:
+            rows = conn.exec_driver_sql(
+                "SELECT strategy, "
+                "COALESCE(SUM(pnl), 0) AS total, "
+                "COALESCE(SUM(CASE WHEN trading_day = ? THEN pnl ELSE 0 END), 0) AS today "
+                "FROM trade_rounds WHERE account = ? GROUP BY strategy",
+                (day, account),
+            ).fetchall()
+    except Exception as exc:
+        log(f"读 trade_rounds 累计失败：{exc}")
+        return {}, {}
+    total = {str(r[0]): float(r[1] or 0.0) for r in rows}
+    today = {str(r[0]): float(r[2] or 0.0) for r in rows}
+    return total, today
 
 
 def mark_stale_orders(monitor, account: str, log) -> int:
@@ -165,12 +217,17 @@ def lots_from_trades(monitor, account: str, vt_symbol: str, direction: str,
         with monitor.engine.connect() as conn:
             # trades 本身没有 direction/offset，必须回查 orders；
             # orders 每个状态一行，只取该 vt_orderid 的最新一行，避免成交重复。
+            # vt_orderid 必须连 account 一起 JOIN：monitor.db 是实盘/模拟盘共享的，
+            # 两个 CTP 会话的 frontid_sessionid_orderref 完全可能撞号，只按
+            # vt_orderid 关联会取到另一个账户的方向/开平，FIFO 配对和盈亏就全错了。
             rows = conn.exec_driver_sql(
                 "SELECT o.direction, o.offset, t.price, t.volume "
-                "FROM trades t JOIN orders o ON o.vt_orderid = t.vt_orderid "
+                "FROM trades t JOIN orders o "
+                "  ON o.vt_orderid = t.vt_orderid AND o.account = t.account "
                 "WHERE t.account = ? AND t.symbol = ? AND t.exchange = ? "
                 "AND o.id = (SELECT MAX(o2.id) FROM orders o2 "
-                "            WHERE o2.vt_orderid = o.vt_orderid) "
+                "            WHERE o2.vt_orderid = o.vt_orderid "
+                "              AND o2.account = o.account) "
                 "ORDER BY t.id",
                 (account, symbol, exchange),
             ).fetchall()

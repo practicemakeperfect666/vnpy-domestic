@@ -20,6 +20,27 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def default_db_dir() -> Path:
+    """监控库（monitor / realtime / market）的默认目录：仓库根的**上一级**。
+
+    也就是「项目外部的同级目录」：
+
+        C:\\...\\Desktop\\vnpy\\vnpy-domestic   ← 仓库
+        C:\\...\\Desktop\\vnpy\\               ← 默认落这里（实盘/模拟盘天然共享同一份）
+
+    装进 site-packages 时没有「项目同级目录」这个概念，退回 ~/vnpy-data。
+    三个进程（实盘 / 模拟盘 / web 后端）都用这个函数解析，保证默认值永远一致。
+    """
+    if "site-packages" in REPO_ROOT.parts:
+        return Path.home() / "vnpy-data"
+    return REPO_ROOT.parent
+
+
+def default_monitor_db_path() -> Path:
+    """MONITOR_DB_PATH 的默认值：`<仓库根>/../monitor.db`。"""
+    return default_db_dir() / "monitor.db"
+
+
 def candidate_paths() -> list[Path]:
     """账户目录存在 `.vntrader` 时只读它；否则回退仓库/家目录。"""
     account_dir = Path.cwd() / ".vntrader"

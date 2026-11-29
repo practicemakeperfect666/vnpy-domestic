@@ -21,6 +21,13 @@ build/
 .idea/
 .kilo/
 
+# 工具缓存 / 虚拟环境（.ruff_cache 自带 .gitignore，这里显式一份更稳）
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
 # OS
 Thumbs.db
 .DS_Store
@@ -28,5 +35,24 @@ Thumbs.db
 # uv
 uv.lock
 
-# 改动前的备份（脚本自动生成）
+# 改动前的备份（脚本自动生成）；*.bak 是裸后缀，*.bak.* 是带日期的
 *.bak.*
+*.bak
+*.bak-*
+
+# 运行日志（现在都由 monitor.db / .vntrader/log 承载，落盘 .log 一律不入库）
+*.log
+
+# pytest / 测试临时目录（部分环境系统 temp 不可写，会落在仓库内）
+pytest_tmp/
+.pytest_tmp/
+tests/_kline_test_data/
+tests/_calendar_test_data/
+tests/kline_*/
+tests/tmp*/
+
+# 监控库（万一被指到仓库里）
+*.db
+*.db-wal
+*.db-shm
+*.db-journal

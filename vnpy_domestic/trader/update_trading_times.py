@@ -1,7 +1,9 @@
 # trading_time.py
+import contextlib
 import csv
 import json
 import os
+import tempfile
 from pathlib import Path
 
 import requests
@@ -195,11 +197,18 @@ class TradingTime:
             print("⚠️ 没有交易时间数据可保存")
             return False
 
+        tmp_name = None
         try:
             output_dir = output_path.parent
             output_dir.mkdir(parents=True, exist_ok=True)
 
-            with open(output_path, "w", newline="", encoding="utf-8-sig") as f:
+            # 原子写：先写同目录临时文件，写完再 os.replace 覆盖。
+            # 直接 open(path, "w") 一旦被 kill/断电打断就留下半截 CSV，
+            # 而 domain/sessions.py 在 import 时就会解析它 —— 半截文件等于交易起不来。
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(output_dir), prefix=".trading_times.", suffix=".tmp"
+            )
+            with os.fdopen(fd, "w", newline="", encoding="utf-8-sig") as f:
                 fieldnames = [
                     "ProductID",
                     "ExchangeID",
@@ -267,6 +276,8 @@ class TradingTime:
                         }
                     )
 
+            os.replace(tmp_name, output_path)   # 原子替换：读者只会看到旧文件或新文件
+            tmp_name = None                     # 已落地，别在 finally 里删掉
             print(f"✅ 交易时间已保存到: {output_path.absolute()}")
             print(f"   共 {len(self.trading_data)} 个品种")
 
@@ -277,6 +288,10 @@ class TradingTime:
         except Exception as e:
             print(f"❌ 保存CSV失败: {e}")
             return False
+        finally:
+            if tmp_name:
+                with contextlib.suppress(OSError):
+                    Path(tmp_name).unlink(missing_ok=True)
 
     def _print_preview(self):
         """打印数据预览"""

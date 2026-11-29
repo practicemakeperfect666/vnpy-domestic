@@ -1,11 +1,14 @@
 """带仓移仓（换月）状态机 —— 全项目风险最高的一段代码，独立成模块以便单测。
 
-流程：冻结 → 撤单 → 新合约开仓 → 旧合约平仓 → 交回事件线程切合约。
+流程**固定为先平后开**：冻结 → 撤单 → 平旧合约 → 开新合约 → 交回事件线程切合约。
+先平后开不会出现新旧合约双倍持仓的窗口，保证金占用低，也不会留下锁仓形态；
+代价是旧仓平掉到新仓开出之间有几秒零仓，所以失败补救必须可靠。
 
-失败分两阶段收尾，这是本模块的核心不变量：
-- **阶段 A（老仓一手没动）**：把新仓按实际成交量平掉，老合约保持不动；
-- **阶段 B（老仓已经平了一部分）**：绝不回滚新仓（否则两边敞口反向），
-  只继续把老仓平完；补不平就停策略、报出策略外账，等人工接管。
+失败收场按"老仓平到哪了"分三种，这是本模块的核心不变量：
+- 新仓一手没开：把已平掉的旧仓买回来（`restore_old_leg`），本次放弃、下个窗口重试；
+- 新仓开了一部分：**绝不回滚新仓**（否则两边敞口反向），只把新腿补满继续切
+  （`open_new_remaining`）；
+- 补不满：停策略、报出策略外账，等人工接管。
 
 线程约束：本模块只在**移仓线程**里跑，不碰策略的 on_init/on_start（那是事件
 线程的事）。策略对象只传进来读 `strategy_name`/`vt_symbol`/`pos`/`trading`。
@@ -17,11 +20,13 @@
 
 from __future__ import annotations
 
+import os
+
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from vnpy.trader.constant import Direction, Offset
+from vnpy.trader.constant import Direction, Offset, Status
 
 from vnpy_domestic.domain import calendar
 from vnpy_domestic.execution import positions
@@ -44,6 +49,91 @@ class MigrateState:
     close_fills: list[tuple[Offset, float, float]] = field(default_factory=list)
     closed_old: float = 0.0
     open_avg: float = 0.0
+
+
+# 追单：一条腿最多追这么多轮（`ROLLOVER_CHASE_ROUNDS`）。
+# 每轮都**重新取最新对手价**，跳数固定；只有手数随成交递减。
+try:
+    CHASE_ROUNDS = max(1, int(os.getenv("ROLLOVER_CHASE_ROUNDS", "3") or "3"))
+except ValueError:
+    CHASE_ROUNDS = 3
+
+
+class OverfillError(RuntimeError):
+    """成交手数超过预期：账本与柜台必然不一致，只能停策略人工处理。
+
+    自动回滚/补平都会按"预期手数"算，遇到超量只会越搞越乱，所以单独抛这个类型，
+    由引擎直接停策略，不进 `_recover_close_first`。
+    """
+
+
+def chase_leg(host, strategy, vt_symbol: str, direction: Direction,
+              offset: Offset, volume: float, label: str, rounds: int | None = None,
+              ) -> tuple[list[tuple[str, float, float]], bool, float, bool, int]:
+    """下单并追单：没成交不再干等，撤掉剩余后**用最新对手价再报一次**。
+
+    每轮只报剩余手数，价格 = **最新**对手价 ± 固定跳数（`rollover_slippage_ticks`）。
+    盘口变了价就跟着变，跳数不逐轮累加。
+    返回 ``(orders, 是否成交满, 最后报价, 最后一轮是否撤干净, 被拒轮数)``；
+    `orders` 里每项是 `(vt_orderid, 成交手数, 报价)` —— **没追满也要返回**，
+    收场逻辑要靠它判断"新腿开没开、旧仓平了多少"。
+    """
+    base_ticks = int(getattr(host, "rollover_slippage_ticks", 3) or 3)
+    total_rounds = rounds or CHASE_ROUNDS
+    if volume <= 0:
+        return [], True, 0.0, True, 0        # 没有要报的手数（正常流程不会走到）
+    remaining = volume
+    orders: list[tuple[str, float, float]] = []
+    last_price = 0.0
+    settled = True
+    rejected = 0
+
+    for round_no in range(1, total_rounds + 1):
+        # 每轮重新读盘口：对手价是「当下」的，跳数固定
+        price = host._aggressive_price(vt_symbol, direction, base_ticks)
+        if not price:
+            raise RuntimeError(f"{vt_symbol} 没有行情，无法{label}（第 {round_no} 轮）")
+        last_price = price
+        vt_orderid = host._send_manual(
+            strategy, vt_symbol, direction, offset, price, remaining)
+        if not vt_orderid:
+            continue
+
+        filled, settled = host._finish_order(vt_orderid, remaining)
+        if _is_rejected(host, vt_orderid):
+            rejected += 1
+            if rejected == 1:       # 同一个原因刷屏没意义，每腿只报第一次
+                host.notify.send_text(
+                    f"⚠️ {label}委托被拒：{vt_symbol} {offset.value} "
+                    f"{remaining:g} 手 @ {price:g}\n"
+                    f"  查柜台/交易所回报确认原因，继续追剩余手数")
+        if filled > remaining + 1e-6:
+            # 超量成交：多出来的手数不在策略账本里，自动回滚只会越搞越乱
+            host.notify.send_text(
+                f"🚨 {label}超量成交：{vt_symbol} 预计 {remaining:g} 手，"
+                f"实际成交 {filled:g} 手\n"
+                f"  多出的手数不在策略账本里，已中止移仓，请立即人工核对两边持仓")
+            raise OverfillError(
+                f"{label}超量成交（{vt_symbol} 预计 {remaining:g} 手，实成 {filled:g} 手）")
+        if filled > 0:
+            orders.append((vt_orderid, filled, price))
+        remaining -= filled
+        if remaining <= 1e-6:
+            return orders, True, last_price, True, rejected
+        if not settled:
+            # 撤不掉的活单还会继续成交，这时再报就是超量
+            return orders, False, last_price, False, rejected
+
+    return orders, False, last_price, settled, rejected
+
+
+def _is_rejected(host, vt_orderid: str) -> bool:
+    """这笔委托是不是被柜台/交易所拒了（只用于通知，不影响主流程）。"""
+    try:
+        order = host.main_engine.get_order(vt_orderid)
+    except Exception:
+        return False
+    return getattr(order, "status", None) == Status.REJECTED
 
 
 class PositionMigrator:
@@ -88,13 +178,21 @@ class PositionMigrator:
                     "  若该合约还有别的策略在跑，可能把它的仓一起移走，请核对持仓"
                 )
 
-        # 账户总量必须 >= 本策略手数，否则说明归属已错乱，不能动
+        # 账户总量 < 本策略手数：默认只告警、仍按账本手数移仓。
+        # 原因：CTP 持仓没有策略标签（含人工仓/其它策略），而且 simnow 的持仓
+        # 回报可能晚到几分钟；拿它当中止条件会让移仓在启动初期必然失败。
+        # 真要严格拦截时设 ROLLOVER_STRICT_ATTRIBUTION=1。
         account_total = long_vol + short_vol
         if use_lots and account_total + 1e-6 < qty:
-            host.notify.send_text(
-                templates.migration_attribution_mismatch(name, old, account_total, qty))
-            host._migrating.discard(name)
-            return None
+            host.write_log(
+                f"{name}：账户 {old} 仅 {account_total:g} 手，本策略账内 {qty:g} 手"
+                f"（可能持仓回包还没到或含人工仓），仍按账本移仓", strategy)
+            if os.getenv("ROLLOVER_STRICT_ATTRIBUTION", "0").strip() == "1":
+                host.notify.send_text(
+                    templates.migration_attribution_mismatch(
+                        name, old, account_total, qty))
+                host._migrating.discard(name)
+                return None
 
         return MigrateState(
             name=name, old=old, new=new_vt_symbol, qty=qty, yd=yesterday,
@@ -159,169 +257,124 @@ class PositionMigrator:
 
     # ------------------------------------------------------------ 2) 开新仓
     def open_new_leg(self, strategy, state: MigrateState) -> None:
-        """新合约对手价开仓，成交价与成交量记进 state。"""
+        """新合约开仓：对手价起步，没成交就重取盘口追，直到成交满或追满轮数。"""
         host = self.host
         open_dir = Direction.LONG if state.is_long else Direction.SHORT
-        price = host._aggressive_price(state.new, open_dir)
-        if not price:
-            raise RuntimeError(f"{state.new} 没有行情，无法移仓")
+        orders, complete, price, settled, rejected = chase_leg(
+            host, strategy, state.new, open_dir, Offset.OPEN, state.qty, "新合约开仓")
 
-        vt_orderid = host._send_manual(
-            strategy, state.new, open_dir, Offset.OPEN, price, state.qty)
-        if not vt_orderid:
-            raise RuntimeError(
-                f"新合约开仓委托失败（{state.new} {state.qty:g} 手 @ {price}）")
+        # 没追满也要把成交记进 state：收场逻辑靠它判断"新腿开没开"
+        state.opened.extend((vt_orderid, filled) for vt_orderid, filled, _ in orders)
+        fills: list[tuple[float, float]] = []
+        for vt_orderid, filled, order_price in orders:
+            got = host._order_trades(vt_orderid, order_price, filled)
+            fills.extend(got or [(order_price, filled)])
+        total = sum(vol for _, vol in fills)
+        if total:
+            state.open_avg = sum(p * v for p, v in fills) / total
 
-        filled, settled = host._finish_order(vt_orderid, state.qty)
-        if filled > 0:
-            state.opened.append((vt_orderid, filled))
-            fills = host._order_trades(vt_orderid, price, filled)
-            state.open_avg = (
-                sum(p * v for p, v in fills) / sum(v for _, v in fills)
-                if fills else price
-            )
-        if filled < state.qty:
+        if not complete:
+            filled = sum(v for _, v, _ in orders)
             if filled > 0:
                 host.notify.send_text(templates.migration_open_partial(
                     state.name, state.new, filled, state.qty, price, settled))
             raise RuntimeError(
-                f"新合约开仓未完全成交（{filled:g}/{state.qty:g} 手）"
-                + ("" if settled else "，委托未能撤销"))
+                f"新合约开仓未完全成交（{filled:g}/{state.qty:g} 手，"
+                f"已追 {CHASE_ROUNDS} 轮"
+                + (f"，其中 {rejected} 轮被拒" if rejected else "")
+                + ("" if settled else "，有委托未能撤销")
+                + "）")
         host.notify.send_text(templates.migration_open_done(
             state.name, state.new, state.qty, state.open_avg))
 
     # ------------------------------------------------------------ 3) 平旧仓
     def close_old_leg(self, strategy, state: MigrateState) -> None:
-        """平掉老合约，按交易所规则拆平昨/平今。"""
+        """平掉老合约，按交易所规则拆平昨/平今；每一腿都追单。"""
         host = self.host
         close_dir = Direction.SHORT if state.is_long else Direction.LONG
         exchange = state.old.rsplit(".", 1)[-1]
 
         for offset, volume in positions.close_plan(exchange, state.qty, state.yd):
-            old_price = host._aggressive_price(state.old, close_dir)
-            if not old_price:
-                raise RuntimeError(f"{state.old} 没有行情，无法平旧仓")
+            orders, complete, price, settled, rejected = chase_leg(
+                host, strategy, state.old, close_dir, offset, volume,
+                f"平旧仓 {offset.value}")
 
-            vt_orderid = host._send_manual(
-                strategy, state.old, close_dir, offset, old_price, volume)
-            if not vt_orderid:
-                raise RuntimeError(
-                    f"平旧仓委托失败（{state.old} {offset.value} {volume:g} 手）")
-
-            filled, settled = host._finish_order(vt_orderid, volume)
-            for price, vol in host._order_trades(vt_orderid, old_price, filled):
-                state.close_fills.append((offset, price, vol))
+            for vt_orderid, filled, order_price in orders:
+                for fill_price, fill_vol in host._order_trades(
+                        vt_orderid, order_price, filled):
+                    state.close_fills.append((offset, fill_price, fill_vol))
+            filled = sum(v for _, v, _ in orders)
             state.closed_old += filled
 
-            if filled < volume:
+            if not complete:
                 host.notify.send_text(templates.migration_close_partial(
                     state.name, state.old, offset.value, filled, volume,
-                    old_price, state.closed_old, state.qty, settled))
+                    price, state.closed_old, state.qty, settled))
                 raise RuntimeError(
-                    f"平旧仓未完全成交（{offset.value} {filled:g}/{volume:g} 手）"
-                    + ("" if settled else "，委托未能撤销"))
+                    f"平旧仓未完全成交（{offset.value} {filled:g}/{volume:g} 手，"
+                    f"已追 {CHASE_ROUNDS} 轮"
+                    + (f"，其中 {rejected} 轮被拒" if rejected else "")
+                    + ("" if settled else "，有委托未能撤销")
+                    + "）")
             host.notify.send_text(templates.migration_close_done(
-                state.name, filled, offset.value, old_price))
+                state.name, filled, offset.value, price))
 
-    # ------------------------------------------------- 阶段 B：只往前补平
-    def close_remaining_old(self, strategy, state: MigrateState, exc: Exception) -> bool:
-        """老仓已平掉一部分：只继续平，不回滚新仓。返回 True = 补平完成。"""
+    # ------------------------------------- 先平后开：回滚 = 把旧仓补回来
+    def restore_old_leg(self, strategy, state: MigrateState, volume: float) -> bool:
+        """close-first 的回滚：把已经平掉的旧仓按原方向买/卖回来。
+
+        先平后开时没有"新仓可回滚"，唯一的回滚就是把旧仓恢复，
+        让系统回到移仓前的状态（下一轮窗口再重试）。
+        """
         host = self.host
-        close_dir = Direction.SHORT if state.is_long else Direction.LONG
-        exchange = state.old.rsplit(".", 1)[-1]
-        remaining = state.qty - state.closed_old
-        host.notify.send_text(templates.migration_close_interrupted(
-            state.name, exc, state.closed_old, remaining))
-
-        cancel_failed = False
-        for attempt in range(1, 4):
-            # 每轮按**本策略剩余批次**重算（别的策略的仓不能平）
-            lot_now, lot_yd_now = host._strategy_position(state.name)
-            if lot_now > 0:
-                yd_now = lot_yd_now
-                live = min(lot_now, remaining)
-            else:
-                ln, sn, lyd, syd = host._ctp_position(state.old)
-                live = min(ln if state.is_long else sn, remaining)
-                yd_now = lyd if state.is_long else syd
-
-            if live <= 0:
-                state.closed_old = state.qty
-                remaining = 0.0
-                break
-
-            for offset, volume in positions.close_plan(exchange, live, yd_now):
-                old_price = host._aggressive_price(state.old, close_dir)
-                if not old_price:
-                    break
-                vt_orderid = host._send_manual(
-                    strategy, state.old, close_dir, offset, old_price, volume)
-                if not vt_orderid:
-                    continue
-
-                filled, settled_now = host._finish_order(vt_orderid, volume)
-                for price, vol in host._order_trades(vt_orderid, old_price, filled):
-                    state.close_fills.append((offset, price, vol))
-                state.closed_old += filled
-
-                if not settled_now:
-                    # 撤不掉 = 还有活单会继续成交，再补平就会超平
-                    host.notify.send_text(templates.migration_cancel_failed(
-                        state.name, state.old, state.closed_old, state.qty))
-                    cancel_failed = True
-                    break
-
-            if cancel_failed:
-                break
-            remaining = state.qty - state.closed_old
-            if remaining <= 0:
-                break
-            host.write_log(f"第 {attempt} 次补平未完成，剩 {remaining:g} 手", strategy)
-
-        if remaining > 0:
-            old_vol, _, _, _ = host._ctp_position(state.old)
-            new_vol, _, _, _ = host._ctp_position(state.new)
-            host.notify.send_text(templates.migration_manual_needed(
-                state.name, state.old, state.new, old_vol, new_vol,
-                strategy.pos, remaining))
-            # 策略对象只能在事件线程操作：这里只投递，由引擎在 timer 里 stop
-            host._request_stop(state.name)
-            host._migrating.discard(state.name)
-            return False
-        return True
-
-    # ------------------------------------------------- 阶段 A：回滚新仓
-    def rollback_new_leg(self, strategy, state: MigrateState, exc: Exception) -> None:
-        """老仓一手没动：按实际成交量把新仓平掉，老仓保持不动。"""
-        host = self.host
-        close_dir = Direction.SHORT if state.is_long else Direction.LONG
-
-        if not state.opened:
-            host.notify.send_text(
-                templates.migration_rollback_none(state.name, state.old, state.new, exc))
-
-        rollback_left = 0.0
-        for _vt_orderid, volume in state.opened:
-            tick_price = host._aggressive_price(state.new, close_dir)
-            if not tick_price:
-                rollback_left += volume
-                host.notify.send_text(templates.migration_rollback_no_tick(state.new, volume))
+        if volume <= 0:
+            return True
+        open_dir = Direction.LONG if state.is_long else Direction.SHORT
+        left = volume
+        for _attempt in range(1, 3):
+            price = host._aggressive_price(state.old, open_dir)
+            if not price:
+                host.notify.send_text(
+                    f"🚨 {state.name} 回滚失败：{state.old} 没有行情，旧仓少 {left:g} 手，立即人工处理"
+                )
+                return False
+            vt_orderid = host._send_manual(
+                strategy, state.old, open_dir, Offset.OPEN, price, left)
+            if not vt_orderid:
                 continue
+            filled, settled = host._finish_order(vt_orderid, left)
+            left -= filled
+            if left <= 1e-6:
+                host.notify.send_text(
+                    f"↩️ {state.name} 移仓已回滚：{state.old} 补回 {volume:g} 手"
+                )
+                return True
+            if not settled:
+                break
+        host.notify.send_text(
+            f"🚨 {state.name} 回滚未完成：{state.old} 仍少 {left:g} 手，立即人工处理"
+        )
+        return False
 
-            # 刚开的仓是“今仓”：SHFE/INE 必须平今，净持仓交易所用平仓
-            new_exchange = state.new.rsplit(".", 1)[-1]
-            rb_offset = positions.close_plan(new_exchange, volume, 0.0)[0][0]
-            rollback_id = host._send_manual(
-                strategy, state.new, close_dir, rb_offset, tick_price, volume)
-            rolled, settled = host._finish_order(rollback_id, volume)
+    def open_new_remaining(self, strategy, state: MigrateState) -> bool:
+        """close-first：新腿只成交了一部分时继续补开（最多 3 轮）。"""
+        host = self.host
+        open_dir = Direction.LONG if state.is_long else Direction.SHORT
+        opened = sum(v for _, v in state.opened)
+        for _attempt in range(3):
+            remaining = state.qty - opened
+            if remaining <= 1e-6:
+                return True
+            price = host._aggressive_price(state.new, open_dir)
+            if not price:
+                return False
+            vt_orderid = host._send_manual(
+                strategy, state.new, open_dir, Offset.OPEN, price, remaining)
+            if not vt_orderid:
+                continue
+            filled, _settled = host._finish_order(vt_orderid, remaining)
+            if filled > 0:
+                state.opened.append((vt_orderid, filled))
+                opened += filled
+        return opened >= state.qty - 1e-6
 
-            if rolled < volume:
-                rollback_left += volume - rolled
-                host.notify.send_text(templates.migration_rollback_partial(
-                    state.name, state.new, rolled, volume, settled))
-            elif settled:
-                host.notify.send_text(templates.migration_rollback_done(state.new, rolled))
-
-        if rollback_left > 0:
-            host.notify.send_text(templates.migration_rollback_left(state.new, rollback_left))
-        host._migrating.discard(state.name)

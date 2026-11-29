@@ -131,7 +131,9 @@ def test_write_account_positions_uses_openctp_margin_rate():
 
     engine._write_account_positions()
 
-    account_rows = [r for r in engine.monitor.rows if type(r).__name__ == "Account"]
+    account_rows = [
+        r for r in engine.monitor.rows if type(r).__name__ == "AccountHistory"
+    ]
     assert account_rows
     # 2 手 × 3000 × 乘数 10 × 8% = 4800
     assert account_rows[-1].margin == 4800.0
@@ -151,7 +153,9 @@ def test_account_margin_falls_back_when_rates_not_loaded():
 
     engine._write_account_positions()
 
-    account_rows = [r for r in engine.monitor.rows if type(r).__name__ == "Account"]
+    account_rows = [
+        r for r in engine.monitor.rows if type(r).__name__ == "AccountHistory"
+    ]
     assert account_rows
     # 没有 openctp 数据时按兜底 8% 估算
     assert account_rows[-1].margin == 2 * 3000 * 10 * DEFAULT_MARGIN_RATE

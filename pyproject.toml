@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vnpy-domestic"
-version = "0.2.2"
+version = "0.2.3"
 description = "面向国内期货的 vnpy 增强扩展包"
 requires-python = ">=3.10"
 dependencies = [
@@ -58,8 +58,7 @@ ignore = [
 # vnpy 生态惯例：引擎模块目录用 CamelCase（vnpy 自己的 vnpy_ctastrategy 也是）。
 "vnpy_domestic/RolloverCtaEngine/*" = ["N999"]
 
-# FastAPI 的 Depends(get_db) 必须写在默认参数里，B008 在这里是误报；
-# seed_demo 顶部的 "sys.path 注入后 import" 使 E402 的 noqa 变得多余。
-"web_backend/*" = ["B008", "RUF100"]
+# FastAPI 的 Depends(get_db) 必须写在默认参数里，B008 在这里是误报。
+"web_backend/*" = ["B008"]
 "tests/*" = ["RUF012"]
 "scripts/*" = ["RUF012"]

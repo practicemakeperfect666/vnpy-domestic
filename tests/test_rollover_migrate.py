@@ -7,8 +7,8 @@
     2. 全成                → 切合约、解冻、strategy.pos 对齐、批次按新合约重建
     3. 开新仓未成交        → 回滚（其实没仓可回），冷却 5 分钟
     4. 开新仓只成一半      → 只回滚实际成交的那部分，发“部分成交”通知
-    5. 开新成了、平旧没成  → 阶段 A：平掉新仓回滚
-    6. 平旧只成一半        → 阶段 B：按实际成交量继续补平，补完算成功
+    5. 平旧只成一半        → 把已平掉的旧仓买回来（回滚），本次放弃
+    6. 开新只成一半        → 补满新腿后继续切；补不满就停策略
     7. 平旧补不平          → 停策略 + 报"策略外账"，冷却 1 小时
     8. 两个策略同时移仓    → 切换队列两个都执行，不能互相覆盖
     9. 换月表过期          → 按品种按天只通知一次
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 import unittest
 from collections import defaultdict, deque
 from datetime import date
@@ -101,10 +102,11 @@ class FakeMainEngine:
     “当前 CTP 持仓”重算，而不是拿旧数量重复平仓。
     """
 
-    def __init__(self, positions=None, fills=(), tick=None):
+    def __init__(self, positions=None, fills=(), tick=None, reject=False):
         self.positions = list(positions or [])
         self.fills = list(fills)
         self.tick = tick or FakeTick()
+        self.reject = reject            # True = 所有委托都被柜台拒绝
         self.orders: dict[str, FakeOrder] = {}
         self.orders_by_orderid: dict[str, FakeOrder] = {}
         self.trades: list[FakeTrade] = []
@@ -130,6 +132,15 @@ class FakeMainEngine:
         self._seq += 1
         orderid = f"1_2_{self._seq}"
         vt_orderid = f"CTP.{orderid}"
+        if self.reject:
+            order = FakeOrder(0, Status.REJECTED, req.price, req.symbol,
+                              req.exchange, orderid=orderid)
+            self.orders[vt_orderid] = order
+            self.orders_by_orderid[orderid] = order
+            self.sent.append({"id": vt_orderid, "symbol": req.symbol,
+                              "direction": req.direction, "offset": req.offset,
+                              "volume": req.volume, "price": req.price})
+            return vt_orderid
         filled = self.fills.pop(0) if self.fills else 0
         status = Status.ALLTRADED if filled else Status.NOTTRADED
         order = FakeOrder(
@@ -206,9 +217,9 @@ class FakeStrategy:
         self.inited = True
 
 
-def make_engine(fills, positions=None, pos=3, tick=None) -> tuple:
+def make_engine(fills, positions=None, pos=3, tick=None, reject=False) -> tuple:
     engine = object.__new__(RolloverCtaEngine)      # 跳过 __init__（不需要真引擎）
-    engine.main_engine = FakeMainEngine(positions or [], fills, tick)
+    engine.main_engine = FakeMainEngine(positions or [], fills, tick, reject)
     engine.notify = FakeNotify()
     engine._migrating = set()
     engine._pending_rollover = {}
@@ -217,6 +228,9 @@ def make_engine(fills, positions=None, pos=3, tick=None) -> tuple:
     engine._main_contract_cache = {}
     engine.rollover_slippage_ticks = 3
     engine.order_send_times = {}
+    # 发单瞬间的盘口基准：真实引擎在 __init__ 里初始化，裸对象必须自己补，
+    # 否则 _capture_order_ref 抛 AttributeError，被移仓线程兜底吞掉 → 用例全红。
+    engine.order_ref = {}
     engine.strategies = {}
     engine._pending_switches = deque()
     engine._rollover_fail_notified = {}
@@ -259,6 +273,10 @@ def make_engine(fills, positions=None, pos=3, tick=None) -> tuple:
         return traded >= expect and finished
     engine._wait_traded = _wait_traded
 
+    # 真实 _wait_booked 等的是事件线程把成交回报入账；测试里没有事件线程，
+    # 不 stub 的话每个用例都干等满 5 秒超时（整套从 3 秒变 43 秒）。
+    engine._wait_booked = lambda order_ids, expect, timeout=5.0: True
+
     strategy = FakeStrategy(pos=pos)
     return engine, strategy
 
@@ -289,7 +307,7 @@ class NoPositionTest(unittest.TestCase):
 
 class SuccessTest(unittest.TestCase):
     def test_full_migration(self):
-        # 1 次开新（3 手）+ 1 次平旧（3 手）
+        # 默认先平后开：1 次平旧（3 手）+ 1 次开新（3 手）
         engine, strategy = make_engine(fills=[3, 3], positions=long_positions(3))
         result = run(engine, strategy)
 
@@ -300,109 +318,230 @@ class SuccessTest(unittest.TestCase):
         self.assertEqual(strategy.pos, 3)
         self.assertEqual(engine._migrating, set())
 
-        open_order, close_order = engine.main_engine.sent[0], engine.main_engine.sent[1]
-        self.assertEqual(open_order["symbol"], "m2701")
-        self.assertEqual(open_order["offset"], Offset.OPEN)
+        close_order, open_order = engine.main_engine.sent[0], engine.main_engine.sent[1]
         self.assertEqual(close_order["symbol"], "m2609")
         self.assertEqual(close_order["offset"], Offset.CLOSE)
-        # 超价 3 跳：买 3090+3、卖 3089-3
-        self.assertEqual(open_order["price"], 3093)
+        self.assertEqual(open_order["symbol"], "m2701")
+        self.assertEqual(open_order["offset"], Offset.OPEN)
+        # 超价 3 跳：卖 3089-3、买 3090+3
         self.assertEqual(close_order["price"], 3086)
+        self.assertEqual(open_order["price"], 3093)
 
 
 class OpenFailsTest(unittest.TestCase):
     def test_no_fill_no_rollback(self):
-        engine, strategy = make_engine(fills=[0], positions=long_positions(3))
+        # 平旧仓追 3 轮都没成交 → 追满轮数后放弃；老仓一手没动，无需回滚
+        engine, strategy = make_engine(fills=[], positions=long_positions(3))
         result = run(engine, strategy)
 
         self.assertFalse(result)
         self.assertEqual(engine._migrating, set())
-        self.assertEqual(len(engine.main_engine.sent), 1)      # 只有开仓那一单
-        self.assertEqual(strategy.vt_symbol, "m2609.DCE")      # 合约没动
+        sent = engine.main_engine.sent
+        self.assertEqual(len(sent), 3)                          # 追了 3 轮
+        self.assertTrue(all(o["symbol"] == "m2609" for o in sent))
+        # 每轮只报剩余手数（一直没成交，所以都是 3 手）
+        self.assertEqual([o["volume"] for o in sent], [3, 3, 3])
+        # 盘口没变，价格也就一样（真实环境每轮会取到新对手价）
+        self.assertEqual([o["price"] for o in sent], [3086, 3086, 3086])
+        self.assertEqual(strategy.vt_symbol, "m2609.DCE")       # 合约没动
         self.assertIn("换月移仓失败", "\n".join(engine.logs))
 
 
-class PartialOpenRollbackTest(unittest.TestCase):
-    def test_partial_open_rolls_back_only_filled_volume(self):
-        # 开新只成 1 手（剩下已撤）→ 只回滚这 1 手，老合约 3 手不动
-        engine, strategy = make_engine(fills=[1, 1], positions=long_positions(3))
+class PartialCloseRestoreTest(unittest.TestCase):
+    def test_partial_close_restores_only_filled_volume(self):
+        # 平旧仓追 3 轮只成 1 手（1/0/0，剩余都已撤）→ 只把这 1 手买回来
+        engine, strategy = make_engine(fills=[1, 0, 0, 1], positions=long_positions(3))
         result = run(engine, strategy)
 
         self.assertFalse(result)
         joined = engine.notify.joined()
         self.assertIn("只成交 1/3", joined)
         self.assertIn("已回滚", joined)
-        rollback = engine.main_engine.sent[1]
-        self.assertEqual(rollback["symbol"], "m2701")
-        self.assertEqual(rollback["direction"], Direction.SHORT)
-        self.assertEqual(rollback["volume"], 1)
-        # 老仓一手没动
+        restore = engine.main_engine.sent[3]                    # 前 3 笔是追单
+        self.assertEqual(restore["symbol"], "m2609")
+        self.assertEqual(restore["direction"], Direction.LONG)
+        self.assertEqual(restore["offset"], Offset.OPEN)
+        self.assertEqual(restore["volume"], 1)
+        # 老仓补回后仍是 3 手，合约没动
         self.assertEqual(engine._ctp_position("m2609.DCE")[0], 3)
         self.assertEqual(strategy.vt_symbol, "m2609.DCE")
 
 
-class PhaseARollbackTest(unittest.TestCase):
-    def test_open_ok_close_fails_rollback_new(self):
-        # 开新成交 3 手，平旧 0 手，回滚平新 3 手
-        engine, strategy = make_engine(fills=[3, 0, 3], positions=long_positions(3))
+class OpenLegFailsRestoreTest(unittest.TestCase):
+    def test_close_ok_open_fails_restores_old(self):
+        # 平旧仓一次成交完；开新仓追 3 轮都没成交 → 把旧仓补回 3 手
+        engine, strategy = make_engine(fills=[3, 0, 0, 0, 3], positions=long_positions(3))
         result = run(engine, strategy)
 
         self.assertFalse(result)
-        self.assertIn("↩️ 已回滚", engine.notify.joined())
+        self.assertIn("已回滚", engine.notify.joined())
         self.assertEqual(strategy.vt_symbol, "m2609.DCE")
         self.assertEqual(engine._migrating, set())
-        rollback = engine.main_engine.sent[2]
-        self.assertEqual(rollback["symbol"], "m2701")
-        self.assertEqual(rollback["direction"], Direction.SHORT)
-        self.assertEqual(rollback["volume"], 3)
+        restore = engine.main_engine.sent[4]        # 前 3 轮开新都是 m2701
+        self.assertEqual(restore["symbol"], "m2609")
+        self.assertEqual(restore["direction"], Direction.LONG)
+        self.assertEqual(restore["volume"], 3)
+        self.assertEqual(engine._ctp_position("m2609.DCE")[0], 3)
 
 
-class PhaseBContinueTest(unittest.TestCase):
-    def test_partial_close_then_retry_succeeds(self):
-        # 上期所 3 手：平昨 2 手成功、平今 1 手失败 → 按实时持仓补平 1 手
-        positions = [FakePosition("m2609.SHFE", Direction.LONG, 3, yd_volume=2)]
-        engine, strategy = make_engine(fills=[3, 2, 0, 1], positions=positions)
-        strategy.vt_symbol = "m2609.SHFE"
-        result = run(engine, strategy, new="m2701.SHFE")
+class OpenPartialThenCompleteTest(unittest.TestCase):
+    def test_partial_open_completed_then_switch(self):
+        # 先平后开：平旧仓一次成交完 → 开新仓第 1 轮只成 1 手（剩余已撤）→ 第 2 轮加价补 2 手
+        engine, strategy = make_engine(fills=[3, 1, 2], positions=long_positions(3))
+        result = run(engine, strategy)
 
         self.assertTrue(result)
         joined = engine.notify.joined()
-        self.assertIn("只成交 0/1 手", joined)
-        self.assertIn("继续补平", joined)
         self.assertIn("✅ 换月移仓完成", joined)
-        self.assertEqual(strategy.vt_symbol, "m2701.SHFE")
+        self.assertEqual(strategy.vt_symbol, "m2701.DCE")
+        self.assertEqual(strategy.pos, 3)
+
+        # 开新腿两笔：先 3 手只成 1 手（撤掉剩余），再追 2 手
+        opens = [o for o in engine.main_engine.sent
+                 if o["symbol"] == "m2701" and o["offset"] == Offset.OPEN]
+        self.assertEqual([o["volume"] for o in opens], [3, 2])
+        # 每轮都用最新对手价 ± 3 跳；测试盘口是静态的，所以两笔价格相同
+        self.assertEqual([o["price"] for o in opens], [3093, 3093])
+        # 旧仓一笔都不许再动（已经平完）
         old_orders = [o for o in engine.main_engine.sent if o["symbol"] == "m2609"]
-        self.assertEqual(
-            [o["offset"] for o in old_orders],
-            [Offset.CLOSEYESTERDAY, Offset.CLOSETODAY, Offset.CLOSETODAY],
-        )
-        # 补平按实时持仓只补 1 手，不能拿原来的 3 手再平一次
-        self.assertEqual(old_orders[-1]["volume"], 1)
-        # 实际成交总量必须正好等于 3（委托里有一张 1 手被撤，未成交）
-        old_ids = {o["id"] for o in old_orders}
-        filled = sum(
-            t.volume for t in engine.main_engine.trades if t.vt_orderid in old_ids
-        )
-        self.assertEqual(filled, 3)
-        self.assertEqual(engine._ctp_position("m2609.SHFE")[0], 0)
+        self.assertEqual(len(old_orders), 1)
+        self.assertEqual(engine._ctp_position("m2609.DCE")[0], 0)
 
 
-class PhaseBGiveUpTest(unittest.TestCase):
-    def test_partial_close_cannot_finish_stops_strategy(self):
-        # 平昨 2 手成功，平今 1 手失败，补平 3 次也失败 → 人工接管
-        positions = [FakePosition("m2609.SHFE", Direction.LONG, 3, yd_volume=2)]
-        engine, strategy = make_engine(fills=[3, 2, 0, 0, 0, 0], positions=positions)
-        strategy.vt_symbol = "m2609.SHFE"
-        result = run(engine, strategy, new="m2701.SHFE")
+class ChaseUsesLatestBookTest(unittest.TestCase):
+    def test_chase_reprices_with_latest_book(self):
+        # 第 1 轮没成交 → 盘口上移 2 点 → 第 2 轮必须用新的买一重算（而不是照抄上一轮价）
+        engine, strategy = make_engine(fills=[0, 3, 3], positions=long_positions(3))
+        fake = engine.main_engine
+        original_send = fake.send_order
+
+        def send_order(req, gateway_name):
+            vt_orderid = original_send(req, gateway_name)
+            if len(fake.sent) == 1:                 # 第 1 笔发出后盘口才动
+                fake.tick.bid_price_1 = 3091
+                fake.tick.ask_price_1 = 3092
+            return vt_orderid
+
+        fake.send_order = send_order
+        result = run(engine, strategy)
+
+        self.assertTrue(result)
+        closes = [o for o in fake.sent if o["symbol"] == "m2609"]
+        self.assertEqual(len(closes), 2)
+        # 卖 = 买一 − 3 跳：3089−3=3086，盘口变 3091 后 3091−3=3088
+        self.assertEqual([o["price"] for o in closes], [3086, 3088])
+        # 手数按剩余报：第 2 轮仍是 3 手（第 1 轮没成交）
+        self.assertEqual([o["volume"] for o in closes], [3, 3])
+
+
+class SerialMigrationTest(unittest.TestCase):
+    def test_only_one_migration_at_a_time(self):
+        # 两个实例都待移仓：一次只起一个，等它跑完下一轮才起第二个
+        positions = [FakePosition("m2609.DCE", Direction.LONG, 3, price=3000)]
+        engine, _ = make_engine(fills=[3, 3], positions=positions)
+        s1 = FakeStrategy("s1", "m2609.DCE", pos=3)
+        s2 = FakeStrategy("s2", "m2609.DCE", pos=3)
+        engine.strategies = {"s1": s1, "s2": s2}
+        engine._pending_rollover = {"s1": "m2701.DCE", "s2": "m2701.DCE"}
+        engine._in_rollover_window = lambda: True
+
+        started: list[str] = []
+
+        def fake_migrate(strategy, new_vt_symbol):
+            started.append(strategy.strategy_name)
+            engine._migrating.add(strategy.strategy_name)   # 模拟"已上锁"
+
+        engine._migrate_position = fake_migrate
+
+        engine._run_pending_rollovers()
+        self.assertEqual(started, ["s1"])                   # 只起了第一个
+        self.assertIn("s2", engine._pending_rollover)       # 第二个还在排队
+
+        engine._run_pending_rollovers()                     # s1 还在移：不许起 s2
+        self.assertEqual(started, ["s1"])
+
+        engine._migrating.clear()                           # s1 移完
+        engine._run_pending_rollovers()
+        self.assertEqual(started, ["s1", "s2"])             # 这才轮到 s2
+        self.assertEqual(engine._pending_rollover, {})
+
+
+class MigrationWatchdogTest(unittest.TestCase):
+    def test_stuck_migration_is_released(self):
+        # 串行模式下，一个卡死超过阈值的移仓必须被强制释放，否则后面的实例全不动
+        engine, strategy = make_engine(fills=[], positions=long_positions(3))
+        name = strategy.strategy_name
+        engine.strategies[name] = strategy
+        engine._migrating.add(name)
+        engine._migrating_since = {name: time.time() - 3600}
+        engine.migration_watchdog_seconds = 600
+
+        engine._check_migration_watchdog()
+
+        self.assertEqual(engine._migrating, set())              # 锁已释放
+        self.assertEqual(engine._migrating_since, {})           # 时间戳也清掉
+        self.assertIn(("stop", name), engine.actions)           # 卡住的策略被停
+        self.assertIn("卡住", engine.notify.joined())
+
+    def test_fresh_migration_not_touched(self):
+        engine, strategy = make_engine(fills=[], positions=long_positions(3))
+        name = strategy.strategy_name
+        engine.strategies[name] = strategy
+        engine._migrating.add(name)
+        engine._migrating_since = {name: time.time()}           # 刚起，不该动
+        engine.migration_watchdog_seconds = 600
+
+        engine._check_migration_watchdog()
+
+        self.assertEqual(engine._migrating, {name})
+        self.assertEqual(engine.actions, [])
+
+
+class OrderRejectedTest(unittest.TestCase):
+    def test_rejected_orders_are_reported(self):
+        # 柜台一直拒单：要有一条"委托被拒"的通知，且失败文案里带被拒轮数
+        engine, strategy = make_engine(fills=[], positions=long_positions(3),
+                                       reject=True)
+        result = run(engine, strategy)
 
         self.assertFalse(result)
         joined = engine.notify.joined()
-        self.assertIn("需要人工接管", joined)
+        self.assertIn("委托被拒", joined)
+        self.assertIn("被拒", "\n".join(engine.logs))
+        self.assertEqual(strategy.vt_symbol, "m2609.DCE")     # 没切合约
+        self.assertEqual(engine._migrating, set())
+
+
+class OverfillTest(unittest.TestCase):
+    def test_overfill_stops_without_recovery(self):
+        # 只要平 3 手，柜台却成交 5 手 → 立刻停策略，绝不做自动回滚
+        engine, strategy = make_engine(fills=[5], positions=long_positions(3))
+        result = run(engine, strategy)
+
+        self.assertFalse(result)
+        joined = engine.notify.joined()
+        self.assertIn("超量成交", joined)
         self.assertIn(("stop", "dual_ma"), engine.actions)
-        self.assertEqual(strategy.vt_symbol, "m2609.SHFE")     # 没切合约
+        self.assertEqual(strategy.vt_symbol, "m2609.DCE")     # 没切合约
+        # 只下了那一笔，没有再补单/回滚
+        self.assertEqual(len(engine.main_engine.sent), 1)
+
+
+class OpenPartialCannotFinishTest(unittest.TestCase):
+    def test_partial_open_cannot_finish_stops_strategy(self):
+        # 平旧 3 手完整 → 开新只成 1 手 → 补开 3 次都失败 → 停策略、不切合约
+        engine, strategy = make_engine(
+            fills=[3, 1, 0, 0, 0], positions=long_positions(3))
+        result = run(engine, strategy)
+
+        self.assertFalse(result)
+        joined = engine.notify.joined()
+        self.assertIn("移仓补救失败", joined)
+        self.assertIn(("stop", "dual_ma"), engine.actions)
+        self.assertEqual(strategy.vt_symbol, "m2609.DCE")     # 没切合约
         self.assertEqual(engine._migrating, set())
         self.assertIn("换月移仓失败", "\n".join(engine.logs))
-        # 关键：绝不回滚新仓（否则会制造反向敞口）
+        # 关键：绝不反向平掉新腿（会制造反向敞口）
         new_side = [o for o in engine.main_engine.sent
                     if o["symbol"] == "m2701" and o["offset"] != Offset.OPEN]
         self.assertEqual(new_side, [])
@@ -498,7 +637,9 @@ class NetPositionTest(unittest.TestCase):
         result = run(engine, strategy)
 
         self.assertTrue(result)
-        self.assertEqual(engine.main_engine.sent[0]["direction"], Direction.LONG)
+        # 先平后开：第一单是平多（卖出），第二单才是开多（买入）
+        self.assertEqual(engine.main_engine.sent[0]["direction"], Direction.SHORT)
+        self.assertEqual(engine.main_engine.sent[1]["direction"], Direction.LONG)
         self.assertIn("多 3 手", engine.notify.joined())
         self.assertEqual(strategy.pos, 3)
 

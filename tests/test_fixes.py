@@ -31,7 +31,6 @@ from vnpy.trader.object import TickData
 from vnpy_domestic import config
 from vnpy_domestic.monitor import repo
 from vnpy_domestic.monitor.models import Base, Order
-from vnpy_domestic.monitor.snapshot import write_position_snapshot
 from vnpy_domestic.notify.service import ACCOUNT_LABELS, NotificationManager
 from vnpy_domestic.pnl.lots import trading_day
 from vnpy_domestic.RolloverCtaEngine.RolloverCtaEngine import (
@@ -80,41 +79,6 @@ def test_non_first_session_first_tick_is_not_cumulative(monkeypatch):
     bg.update_tick(_tick(datetime(2026, 4, 24, 9, 1, 0, 500000), 629.0))
 
     assert bars[0].volume == 7.0
-
-
-def test_flat_position_writes_zero_row():
-    class FakeMonitor:
-        def __init__(self) -> None:
-            self.rows: list = []
-
-        def write(self, row) -> None:
-            self.rows.append(row)
-
-    class FakeHost:
-        account = "simnow"
-        strategy_lots: dict = {}
-        _migrating: set = set()
-
-        def __init__(self) -> None:
-            self.monitor = FakeMonitor()
-
-        def _lots_avg(self, lots):
-            return 0.0
-
-        def _floating_entry(self, strategy, avg_price):
-            return 0.0
-
-    class FakeStrategy:
-        strategy_name = "s1"
-        vt_symbol = "m2701.DCE"
-        pos = 0
-
-    host = FakeHost()
-    write_position_snapshot(host, FakeStrategy(), "s1")
-
-    assert len(host.monitor.rows) == 1
-    assert host.monitor.rows[0].volume == 0
-    assert host.monitor.rows[0].vt_symbol == "m2701.DCE"
 
 
 def _make_monitor():
@@ -266,3 +230,16 @@ def test_split_close_plan_shfe_only():
     assert engine._split_close_plan(strategy, Offset.CLOSE, 3, False, False) == [
         (Offset.CLOSE, 3)
     ]
+
+
+def test_default_monitor_db_path_is_relative_sibling_of_repo():
+    """交易进程的默认库 = 仓库的上一级（相对位置），不写死任何绝对路径。"""
+    from vnpy_domestic.config import REPO_ROOT, default_db_dir, default_monitor_db_path
+
+    db = default_monitor_db_path()
+    assert db.name == "monitor.db"
+    assert db.parent == REPO_ROOT.parent, "默认目录必须是 vnpy-domestic 的上一级"
+    assert default_db_dir() == REPO_ROOT.parent
+    # 跟随仓库位置走：仓库挪走，默认库跟着挪，绝不指向某个固定盘符
+    assert REPO_ROOT.parent in db.parents
+    assert "site-packages" not in db.parts

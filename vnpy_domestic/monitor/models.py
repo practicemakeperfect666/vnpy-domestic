@@ -1,14 +1,13 @@
-"""SQLAlchemy models for the monitor database (monitor.db).
+"""SQLAlchemy models for monitor.db (history/audit only).
 
-This is the ONLY declaration of the monitor.db schema. The trading process
-creates and migrates the tables from it (see migrate.py); the read-only web
-backend imports these very classes and keeps no copy of its own.
+Current state lives in realtime.db (see realtime_models.py); K-lines live in
+market.db (see market_models.py). This module keeps only the event/aggregate
+tables the new path still uses.
 
-All time fields store Beijing-time strings "YYYY-MM-DD HH:MM:SS"; the
-frontend renders them with zero conversion.
+All time fields store Beijing-time strings "YYYY-MM-DD HH:MM:SS".
 """
 
-from sqlalchemy import JSON, Float, String
+from sqlalchemy import Float, String
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -34,6 +33,8 @@ class Order(Base):
     submit_time: Mapped[str] = mapped_column(String(32))
     queue_delay_ms: Mapped[float] = mapped_column(Float, default=0)
     cancel_delay_ms: Mapped[float] = mapped_column(Float, default=0)
+    # 发单瞬间的对手价（滑点基准，单位:元）；NULL=没抓到
+    ref_price: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class Trade(Base):
@@ -49,68 +50,49 @@ class Trade(Base):
     price: Mapped[float] = mapped_column(Float)
     volume: Mapped[float] = mapped_column(Float)
     slippage: Mapped[float] = mapped_column(Float, default=0)
+    # 滑点（跳）：(成交价 − 发单瞬间对手价) / pricetick × 方向。
+    # 正数=不利；NULL=当时没抓到盘口（集合竞价/涨跌停/历史数据）
+    slip_ticks: Mapped[float | None] = mapped_column(Float, nullable=True)
     trade_time: Mapped[str] = mapped_column(String(32))
 
 
-class Position(Base):
-    __tablename__ = "positions"
+class AccountHistory(Base):
+    """CTP 账户资金历史（15 分钟 + 进程退出时留档）。"""
 
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    strategy: Mapped[str] = mapped_column(String(64), index=True)
-    account: Mapped[str] = mapped_column(String(16), index=True)
-    vt_symbol: Mapped[str] = mapped_column(String(32))
-    direction: Mapped[str] = mapped_column(String(8))
-    volume: Mapped[float] = mapped_column(Float)
-    avg_price: Mapped[float] = mapped_column(Float)
-    pnl: Mapped[float] = mapped_column(Float, default=0)
-    pnl_mtm: Mapped[float] = mapped_column(Float, default=0)
-    trading_day: Mapped[str] = mapped_column(String(16))
-    snapshot_time: Mapped[str] = mapped_column(String(32))
-
-
-class AccountPosition(Base):
-    """CTP account-level real positions (separate from strategy positions)."""
-
-    __tablename__ = "account_positions"
+    __tablename__ = "account_history"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     account: Mapped[str] = mapped_column(String(16), index=True)
     accountid: Mapped[str] = mapped_column(String(32), default="")
-    vt_symbol: Mapped[str] = mapped_column(String(32))
-    direction: Mapped[str] = mapped_column(String(8))
-    volume: Mapped[float] = mapped_column(Float)
-    price: Mapped[float] = mapped_column(Float)
-    pnl: Mapped[float] = mapped_column(Float, default=0)
-    snapshot_time: Mapped[str] = mapped_column(String(32))
-
-
-class AccountIntradayPnl(Base):
-    """Account-level intraday P&L (realized + floating, sourced from CTP)."""
-
-    __tablename__ = "account_intraday_pnl"
-
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    account: Mapped[str] = mapped_column(String(16), index=True)
-    accountid: Mapped[str] = mapped_column(String(32), default="")
-    trading_day: Mapped[str] = mapped_column(String(16))
-    realized_pl: Mapped[float] = mapped_column(Float, default=0)
-    floating_pl: Mapped[float] = mapped_column(Float, default=0)
-    balance: Mapped[float] = mapped_column(Float, default=0)
-    snapshot_time: Mapped[str] = mapped_column(String(32))
-
-
-class Account(Base):
-    __tablename__ = "accounts"
-
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    account: Mapped[str] = mapped_column(String(16), index=True)
-    accountid: Mapped[str] = mapped_column(String(32), default="")
+    trading_day: Mapped[str] = mapped_column(String(16), index=True)
     balance: Mapped[float] = mapped_column(Float)
     available: Mapped[float] = mapped_column(Float)
-    frozen: Mapped[float] = mapped_column(Float, default=0)
-    margin: Mapped[float] = mapped_column(Float, default=0)
+    frozen: Mapped[float] = mapped_column(Float)
+    margin: Mapped[float] = mapped_column(Float)
+    # CTP AccountData 原始字段：柜台给什么就存什么，不做账户级推导
+    position_profit: Mapped[float] = mapped_column(Float, default=0)
+    close_profit: Mapped[float] = mapped_column(Float, default=0)
+    commission: Mapped[float] = mapped_column(Float, default=0)
+    snapshot_time: Mapped[str] = mapped_column(String(32), index=True)
+
+
+class AccountPositionHistory(Base):
+    """CTP 账户持仓历史（15 分钟 + 进程退出时留档），含今/昨仓。"""
+
+    __tablename__ = "account_position_history"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    account: Mapped[str] = mapped_column(String(16), index=True)
+    accountid: Mapped[str] = mapped_column(String(32), default="")
+    trading_day: Mapped[str] = mapped_column(String(16), index=True)
+    vt_symbol: Mapped[str] = mapped_column(String(32), index=True)
+    direction: Mapped[str] = mapped_column(String(8))
+    volume: Mapped[float] = mapped_column(Float)
+    yd_volume: Mapped[float] = mapped_column(Float, default=0)
+    today_volume: Mapped[float] = mapped_column(Float, default=0)
+    price: Mapped[float] = mapped_column(Float)
     pnl: Mapped[float] = mapped_column(Float, default=0)
-    snapshot_time: Mapped[str] = mapped_column(String(32))
+    snapshot_time: Mapped[str] = mapped_column(String(32), index=True)
 
 
 class DailyPnl(Base):
@@ -124,56 +106,20 @@ class DailyPnl(Base):
     cumulative_pl: Mapped[float] = mapped_column(Float)
 
 
-class StrategyStatus(Base):
-    __tablename__ = "strategy_status"
+class StrategyHistory(Base):
+    """策略日内权益历史，15 分钟一条（替代旧 strategy_intraday）。"""
+
+    __tablename__ = "strategy_history"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    strategy: Mapped[str] = mapped_column(String(64), index=True)
     account: Mapped[str] = mapped_column(String(16), index=True)
-    symbol: Mapped[str] = mapped_column(String(32))
-    status: Mapped[str] = mapped_column(String(16))
-    pos: Mapped[float] = mapped_column(Float, default=0)
-    pnl: Mapped[float] = mapped_column(Float, default=0)
-    pnl_mtm: Mapped[float] = mapped_column(Float, default=0)
-    parameters: Mapped[dict] = mapped_column(JSON, default=dict)
-    variables: Mapped[dict] = mapped_column(JSON, default=dict)
-    update_time: Mapped[str] = mapped_column(String(32))
-
-
-class ApiStrategyLatest(Base):
-    """物化的『策略最新状态』：每个 (account, strategy) 只有一行。
-
-    只给只读的 web 后端用。strategy_status 仍按 3 秒追加（保留历史），但这张表
-    由写侧 UPSERT 维护，后端直接主键读它，不必每次扫几十万行做 MAX(id) GROUP BY。
-    """
-
-    __tablename__ = "api_strategy_latest"
-
-    account: Mapped[str] = mapped_column(String(16), primary_key=True)
-    strategy: Mapped[str] = mapped_column(String(64), primary_key=True)
-    symbol: Mapped[str] = mapped_column(String(32))
-    status: Mapped[str] = mapped_column(String(16))
-    pos: Mapped[float] = mapped_column(Float, default=0)
-    pnl: Mapped[float] = mapped_column(Float, default=0)
-    pnl_mtm: Mapped[float] = mapped_column(Float, default=0)
-    parameters: Mapped[dict] = mapped_column(JSON, default=dict)
-    variables: Mapped[dict] = mapped_column(JSON, default=dict)
-    update_time: Mapped[str] = mapped_column(String(32))
-
-
-class StrategyIntraday(Base):
-    """Strategy intraday equity snapshot (realized + floating), 15min."""
-
-    __tablename__ = "strategy_intraday"
-
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     strategy: Mapped[str] = mapped_column(String(64), index=True)
-    account: Mapped[str] = mapped_column(String(16), index=True)
+    class_name: Mapped[str] = mapped_column(String(128), default="")
     symbol: Mapped[str] = mapped_column(String(32))
     realized_pl: Mapped[float] = mapped_column(Float, default=0)
     floating_pl: Mapped[float] = mapped_column(Float, default=0)
     equity: Mapped[float] = mapped_column(Float, default=0)
-    snapshot_time: Mapped[str] = mapped_column(String(32))
+    snapshot_time: Mapped[str] = mapped_column(String(32), index=True)
 
 
 class Log(Base):
@@ -185,33 +131,6 @@ class Log(Base):
     strategy: Mapped[str] = mapped_column(String(64), default="")
     account: Mapped[str] = mapped_column(String(16), index=True)
     message: Mapped[str] = mapped_column(String(512))
-
-
-class SystemMetric(Base):
-    __tablename__ = "system_metrics"
-
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    ts: Mapped[str] = mapped_column(String(32))
-    cpu: Mapped[float] = mapped_column(Float)
-    mem: Mapped[float] = mapped_column(Float)
-    disk: Mapped[float] = mapped_column(Float)
-    uptime: Mapped[str] = mapped_column(String(32))
-
-
-class Kline(Base):
-    __tablename__ = "klines"
-
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    symbol: Mapped[str] = mapped_column(String(32), index=True)
-    exchange: Mapped[str] = mapped_column(String(16))
-    account: Mapped[str] = mapped_column(String(16), index=True)
-    interval: Mapped[str] = mapped_column(String(8))
-    datetime: Mapped[str] = mapped_column(String(32), index=True)
-    open: Mapped[float] = mapped_column(Float)
-    high: Mapped[float] = mapped_column(Float)
-    low: Mapped[float] = mapped_column(Float)
-    close: Mapped[float] = mapped_column(Float)
-    volume: Mapped[float] = mapped_column(Float)
 
 
 class TradeRound(Base):
@@ -234,8 +153,7 @@ class TradeRound(Base):
 
 
 class Contract(Base):
-    """One row per contract; upserted by the trading process on every monitor
-    cycle so rollover/new contracts refresh automatically (symbol is the PK)."""
+    """One row per contract; upserted by the trading process on every monitor cycle."""
 
     __tablename__ = "contracts"
 
@@ -245,18 +163,12 @@ class Contract(Base):
     product: Mapped[str] = mapped_column(String(32), default="")
     size: Mapped[float] = mapped_column(Float, default=0)
     pricetick: Mapped[float] = mapped_column(Float, default=0)
-    # 保证金率（小数，0.06 = 6%），来自 openctp 合约字典；0 表示未知
     margin_rate: Mapped[float] = mapped_column(Float, default=0)
     update_time: Mapped[str] = mapped_column(String(32))
 
 
 class Settlement(Base):
-    """Daily settlement price per contract (the exchange's day VWAP).
-
-    Fetched from the exchange daily bar at process start; used as the
-    mark-to-market cost basis for overnight positions (逐日盯市).
-    One row per (account, trading_day, symbol).
-    """
+    """Daily settlement price per contract, used as MTM cost basis."""
 
     __tablename__ = "settlements"
 

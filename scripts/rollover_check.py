@@ -3,7 +3,7 @@
 为什么不直接跑全量更新：全量要拉 2~4 个月、按交易所全合约，约 8 分钟。
 而 99% 的日子没有任何品种换月，只需要看「今天的 OI 排名第一名还是不是表里那个」。
 
-判定口径与 update_rollover_akshare.py 完全一致（同一个 core.pick_raw_main，
+判定口径与 vnpy_domestic/rollover/update.py 完全一致（同一个 core.pick_raw_main，
 同样的 lead=4 防抖、同样的交割月过滤），只是窗口缩到最近 N 个交易日。
 
 退出码
@@ -31,7 +31,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT))
 
-import update_rollover_akshare as upd
+from vnpy_domestic.rollover import update as upd
 
 LEAD = upd.LEAD
 TABLE = upd.default_table()
@@ -42,7 +42,6 @@ def _notify(text: str) -> bool:
     """尽力发通知（读当前目录 `.vntrader/secrets.yaml`；存在 .vntrader 时只读它），
     失败只打印，不影响退出码。"""
     try:
-        sys.path.insert(0, str(ROOT))
         from vnpy_domestic.trader.notification_manager import NotificationManager
 
         nm = NotificationManager()
@@ -101,7 +100,7 @@ def main() -> int:
                 if exchange not in cache:
                     cache[exchange] = upd.fetch_exchange(exchange, start, end)
                 daily = {c: s for c, s in cache[exchange].items()
-                         if c.startswith(product.lower()) or c.startswith(product.upper())}
+                         if upd.variety_of_code(c) == product.upper()}
         except Exception as exc:
             failed.append(f"{product}({type(exc).__name__})")
             continue
@@ -119,11 +118,14 @@ def main() -> int:
         if not cur or not top:
             continue
 
-        # 候选合约连续领先了几天（从后往前数）
+        # 候选合约连续领先了几天（从后往前数，必须是**同一个候选**）。
+        # 原来数的是"当天原始主力 != 表里当前主力"：OI 在两个非当前合约之间
+        # 来回换手时也会天天 +1，于是脚本喊"应换月"，而 update 的防抖
+        # （同一候选连续 LEAD 天）根本不会切 —— 两边判据必须一致。
         streak = 0
         for day in reversed(days):
             t = raw.get(day)
-            if t and t != cur:
+            if t and t == top:
                 streak += 1
             else:
                 break
@@ -144,7 +146,7 @@ def main() -> int:
         print(f"\n需要换月的品种 {len(pending)} 个：")
         for line in pending:
             print("  ·", line)
-        print("\n→ 请跑全量更新：python scripts\\rollover_daily.py")
+        print("\n→ 请跑全量更新：python -m vnpy_domestic.rollover.daily")
         return 10
 
     # 取数失败也要通知：否则"检查通过"是假的

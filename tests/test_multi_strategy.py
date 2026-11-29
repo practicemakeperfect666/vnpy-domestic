@@ -4,6 +4,7 @@
 同合约两个策略时，如果用账户总量决定移仓手数，会把别的策略的仓一起搬走。
 所以移仓手数必须以 `strategy_lots`（本策略批次）为准。
 """
+import os
 import sys
 import unittest
 from datetime import datetime
@@ -48,13 +49,19 @@ class MultiStrategySameProductTest(unittest.TestCase):
         new = [p for p in engine.main_engine.positions if p.vt_symbol == "m2701.DCE"]
         self.assertEqual(sum(p.volume for p in new), 2)
 
-    # ── 归属错乱（账户少于本策略）+ 必须中止，不能乱下单 ──
+    # ── 归属错乱（账户少于本策略）：默认只告警继续，严格模式下中止 ──
+    # 账户持仓没有策略标签（含人工仓/别的策略），simnow 还可能出现持仓回包晚到；
+    # 所以默认不再中止，只有显式 ROLLOVER_STRICT_ATTRIBUTION=1 才拦。
     def test_aborts_when_account_less_than_own_lots(self):
         engine, strategy = self._setup(account_volume=1, lot_volume=2, pos=2)
-        result = run(engine, strategy, new="m2701.DCE")
+        os.environ["ROLLOVER_STRICT_ATTRIBUTION"] = "1"
+        try:
+            result = run(engine, strategy, new="m2701.DCE")
+        finally:
+            os.environ.pop("ROLLOVER_STRICT_ATTRIBUTION", None)
 
         self.assertFalse(result)
-        self.assertEqual(engine.main_engine.sent, [], "归属错乱时一单都不能下")
+        self.assertEqual(engine.main_engine.sent, [], "严格模式下归属错乱一单都不能下")
         self.assertIn("归属不一致", engine.notify.joined())
 
     # ── 没有批次记录时退回账户口径（单策略场景，保持原行为）──

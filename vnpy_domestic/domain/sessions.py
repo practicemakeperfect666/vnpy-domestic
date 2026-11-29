@@ -19,12 +19,18 @@ import csv
 from datetime import datetime, time, timedelta
 from pathlib import Path
 
+from . import calendar
+
 _TRADING_SESSIONS: dict[str, list[tuple[time, time]]] = {}
 _SORTED_PIDS: list[str] = []
 
 
 def _parse_time_ranges(ranges_str: str) -> list[tuple[time, time]]:
-    """'09:00-10:15 | 10:30-11:30' -> [(time(9,0), time(10,15)), ...]"""
+    """'09:00-10:15 | 10:30-11:30' -> [(time(9,0), time(10,15)), ...]
+
+    单段写坏（半截 CSV、缺冒号、多一个 "-"）只跳过那一段，不抛异常 ——
+    这个函数在 `import` 时就会被调用，抛出去等于整个交易进程起不来。
+    """
     if not ranges_str or not ranges_str.strip():
         return []
     result: list[tuple[time, time]] = []
@@ -32,26 +38,38 @@ def _parse_time_ranges(ranges_str: str) -> list[tuple[time, time]]:
         part = part.strip()
         if not part:
             continue
-        start_str, end_str = part.split("-")
-        h1, m1 = (int(x) for x in start_str.strip().split(":"))
-        h2, m2 = (int(x) for x in end_str.strip().split(":"))
-        result.append((time(h1, m1), time(h2, m2)))
+        try:
+            start_str, end_str = part.split("-")
+            h1, m1 = (int(x) for x in start_str.strip().split(":"))
+            h2, m2 = (int(x) for x in end_str.strip().split(":"))
+            result.append((time(h1, m1), time(h2, m2)))
+        except (ValueError, TypeError):
+            continue
     return result
 
 
 def _load_trading_times(csv_path: Path) -> dict[str, list[tuple[time, time]]]:
-    """读 CSV -> {ProductID: [(start, end), ...]}（日盘段 + 夜盘段按文件顺序拼接）。"""
+    """读 CSV -> {ProductID: [(start, end), ...]}（日盘段 + 夜盘段按文件顺序拼接）。
+
+    解析必须容错：这个函数在模块 import 时就会跑，一个写坏的表头/半截行
+    不能把整个包带崩。坏行跳过，整表读不了就当"没有时段表"（= 不过滤）。
+    """
     result: dict[str, list[tuple[time, time]]] = {}
     if not csv_path.exists():
         return result
-    with open(csv_path, encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            pid: str = row["ProductID"].strip()
-            ranges: list[tuple[time, time]] = []
-            ranges.extend(_parse_time_ranges(row.get("day_trading_hours", "")))
-            ranges.extend(_parse_time_ranges(row.get("night_trading_hours", "")))
-            result[pid] = ranges
+    try:
+        with open(csv_path, encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                pid: str = (row.get("ProductID") or "").strip()
+                if not pid:
+                    continue
+                ranges: list[tuple[time, time]] = []
+                ranges.extend(_parse_time_ranges(row.get("day_trading_hours") or ""))
+                ranges.extend(_parse_time_ranges(row.get("night_trading_hours") or ""))
+                result[pid] = ranges
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return {}
     return result
 
 
@@ -203,11 +221,65 @@ def in_rollover_window(now: datetime | None = None) -> bool:
     """换月移仓的时间窗口：只在有连续交易的时段做，避开开盘/收盘瞬间。
 
     09:05–14:45 / 21:05–22:55 / 00:05–02:20。窗口外移仓拿不到盘口，会直接失败。
+    周末与（有日历时）节假日不挂单；节前最后一个交易日晚上也没有夜盘
+    （`ROLLOVER_WINDOW_OVERRIDE=1` 可整体绕过，仅用于演练）。
     """
-    t = (now or datetime.now()).time()
-    hm = (t.hour, t.minute)
-    return (
-        (9, 5) <= hm <= (14, 45)
-        or (21, 5) <= hm <= (22, 55)
-        or (0, 5) <= hm <= (2, 20)
-    )
+    now = now or datetime.now()
+    hm = (now.hour, now.minute)
+
+    # 凌晨段属于**前一晚**开的夜盘：周六凌晨也是（周五夜盘延续到 02:30）。
+    # 所以这里不能问"今天是不是交易日"，要问"昨晚那场夜盘有没有开"。
+    if (0, 5) <= hm <= (2, 20):
+        return calendar.has_night_session(now.date() - timedelta(days=1))
+
+    if not calendar.is_trading_day(now.date()):
+        return False
+
+    if (9, 5) <= hm <= (14, 45):
+        return True
+    # 夜盘段：节前最后一个交易日晚上没有夜盘
+    return (21, 5) <= hm <= (22, 55) and calendar.has_night_session(now.date())
+
+
+def in_trading_session(
+    now: datetime,
+    *,
+    day_start: time,
+    day_end: time,
+    night_start: time,
+    night_end: time,
+    night_cross_midnight: bool = True,
+    midnight_end: time | None = None,
+) -> bool:
+    """现在该不该让交易进程活着（run_cta 的启停判据，纯函数，可单测）。
+
+    和 `is_trading_time` 的分工：那个按品种查 CSV，回答"这个 tick 要不要收";
+    这个回答"整个进程该不该跑"，用的是带余量的启动/退出窗口，并且要处理：
+
+    - 周末白天不跑；
+    - **凌晨段是前一晚夜盘的延续**（周六凌晨也属于周五那场），不能按"今天星期几"判；
+    - 节前最后一个交易日：白天照常，**晚上没有夜盘**；
+    - 有交易日历时，工作日节假日整天不跑。
+    """
+    t = now.time()
+    day = now.date()
+
+    # 1) 凌晨段：前一晚夜盘的延续
+    if night_cross_midnight and midnight_end is not None and t <= midnight_end:
+        return calendar.has_night_session(day - timedelta(days=1))
+
+    # 2) 周末 / 节假日整天不跑
+    if day.weekday() >= 5:
+        return False
+    if not calendar.is_trading_day(day):
+        return False
+
+    # 3) 夜盘窗口：节前那晚没夜盘
+    if night_cross_midnight:
+        if t >= night_start:
+            return calendar.has_night_session(day)
+    elif night_start <= t <= night_end:
+        return calendar.has_night_session(day)
+
+    # 4) 白盘窗口
+    return day_start <= t <= day_end

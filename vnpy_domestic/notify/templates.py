@@ -56,9 +56,11 @@ def migration_cancel_done(name: str, old: str) -> str:
 
 def migration_open_partial(name: str, new: str, filled: float, qty: float,
                            price: float, settled: bool) -> str:
+    # 不要写死"回滚新仓"：先平后开下收场是补满新腿或停策略，
+    # 具体由紧随其后的通知说明。
     text = (f"⚠️ {name}：新合约只成交 {filled:g}/{qty:g} 手（剩余已撤）\n"
             f"  合约: {new}  委托价: {price:.3f}\n"
-            f"  将把已成交的 {filled:g} 手平掉回滚，老合约不动")
+            f"  已开 {filled:g}/{qty:g} 手，正在处理剩余腿")
     return text + ("" if settled else "\n  ⚠️ 委托未能撤销，请立即检查")
 
 
@@ -69,9 +71,10 @@ def migration_open_done(name: str, new: str, qty: float, avg: float) -> str:
 def migration_close_partial(name: str, old: str, offset: str, filled: float,
                             volume: float, price: float, closed: float,
                             qty: float, settled: bool) -> str:
+    # 不要写死后续动作：具体收场（把旧仓买回来 / 继续补）由紧随其后的通知说明。
     text = (f"⚠️ {name}：旧合约 {offset} 只成交 {filled:g}/{volume:g} 手（剩余已撤）\n"
             f"  合约: {old}  委托价: {price:.3f}\n"
-            f"  已平 {closed:g}/{qty:g} 手，继续补平剩余")
+            f"  已平 {closed:g}/{qty:g} 手，正在处理剩余仓位")
     return text + ("" if settled else "\n  ⚠️ 委托未能撤销，请立即检查")
 
 
@@ -147,18 +150,70 @@ def migration_switch_failed(name: str, exc: Exception, new: str,
 
 
 # ────────────────────────── 日报 / 状态 ──────────────────────────
-def daily_pl_summary(lines: list[str], total: float) -> str:
+def daily_pl_summary(lines: list[str], total: float, day: str = "",
+                     complete: bool = True) -> str:
+    """交易日已实现盈亏汇总。
+
+    `day` 是交易日（夜盘归下一交易日）；`complete=False` 表示日盘尚未收盘，
+    此时只汇总截至当前的夜盘/上午段，避免把半天的数字说成“当日”。
+    """
     sep = "─" * 30
+    title = f"📊 交易日盈亏汇总（{day}）" if day else "📊 当日盈亏汇总"
     if not lines:
-        return f"📊 当日盈亏汇总\n{sep}\n  今日无交易"
-    return (f"📊 当日盈亏汇总\n{sep}\n"
-            + "\n\n".join(lines)
-            + f"\n{sep}\n  合计已实现: {total:+.2f} 元")
+        body = "  今日无交易"
+    else:
+        body = ("\n\n".join(lines)
+                + f"\n{sep}\n  合计已实现: {total:+.2f} 元")
+    hint = "" if complete else (
+        "\n  注：日盘尚未收盘，以上为截至当前累计，"
+        "最终以日盘收盘后的汇总为准"
+    )
+    return f"{title}\n{sep}\n{body}{hint}"
 
 
 def daily_pl_line(name: str, vt_symbol: str, pl_amount: float, pos: float) -> str:
     return (f"  {name}  {vt_symbol}\n"
             f"    已实现: {pl_amount:+.2f} 元 | 持仓: {pos:+g}")
+
+
+def position_check_line(symbol: str, ctp_long: float, ctp_short: float,
+                        strat_long: float, strat_short: float) -> str:
+    """收盘持仓对账的一行：CTP 与策略账本的多/空差异。"""
+    return (f"  {symbol}\n"
+            f"    多: CTP {ctp_long:g} / 策略 {strat_long:g} "
+            f"/ 差 {ctp_long - strat_long:+g}\n"
+            f"    空: CTP {ctp_short:g} / 策略 {strat_short:g} "
+            f"/ 差 {ctp_short - strat_short:+g}")
+
+
+def position_internal_line(name: str, vt_symbol: str, pos: float, lots: float) -> str:
+    """策略内部 pos 与批次手数不一致。"""
+    return f"  {name} {vt_symbol}: pos {pos:+g} / lots {lots:g} 手"
+
+
+def position_check_summary(day: str, diff_lines: list[str], internal_lines: list[str],
+                           checked: int) -> str:
+    sep = "─" * 30
+    head = f"📊 收盘持仓对账（{day}）"
+    if not diff_lines and not internal_lines:
+        scope = f"{checked} 个合约" if checked else "无持仓"
+        return f"{head}\n{sep}\n  ✅ CTP 与策略账本一致（{scope}）"
+
+    body: list[str] = [head, sep]
+    if diff_lines:
+        body.append("⚠️ CTP 与策略账本差异（CTP - 策略）：")
+        body.extend(diff_lines)
+    if internal_lines:
+        body.append("⚠️ 策略内部 pos 与批次不一致：")
+        body.extend(internal_lines)
+    body.append(sep)
+    body.append("  请人工核对；对账只告警，不自动修改批次")
+    return "\n".join(body)
+
+
+def position_check_error(day: str, exc: Exception) -> str:
+    return (f"🚨 收盘持仓对账失败（{day}）\n"
+            f"  {type(exc).__name__}: {exc}")
 
 
 def rollover_init_summary(results: dict) -> str:
