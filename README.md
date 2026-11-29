@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
   <br>
   <img src="https://img.shields.io/badge/python-3.10+-blue?style=flat-square&logo=python" alt="Python">
   <img src="https://img.shields.io/badge/vnpy-4.3.0-blue?style=flat-square" alt="vnpy">
@@ -16,38 +16,6 @@
   </p>
   <br>
 </div>
-
----
-
-## 📝 v0.2.3 更新（2026-11）
-
-- **主力连续合约**：主力判定、`data/rollover.json`（随仓库分发，`data_through` 每个交易日 17:30 由父进程守护线程推进）、后复权口径与五个复权点的定位统一整理成 `docs/4_主力连续合约.md`
-- **自动移仓换月**：有仓换月的完整链路（冻结 → 撤单复查 → 平旧 → 开新 → 切合约 → 重启策略）重写进 `docs/5_自动移仓换月.md`，配套下面几条实现改动
-- **监控后端并入本仓库**：`web_backend` 不再是独立包、不用单独 clone / 装依赖——`pip install -e .` 一并装好（`packages.find` 同时包含 `vnpy_domestic*` 与 `web_backend*`，依赖已带 fastapi / uvicorn / sqlalchemy / websockets）
-- **移仓改串行**：一次只起一个实例的移仓线程、其余排队等下一轮（不再是并发起线程），避免同品种一多一空自成交、报单集中撞柜台流控、保证金瞬时占用；新增**移仓看门狗**（`migration_watchdog_seconds`，默认 600 秒），卡死超时强制释放锁 + 停策略 + 报警，不会堵住整条队列
-- **撤单重试改追单**：每腿最多 3 轮（`ROLLOVER_CHASE_ROUNDS`），每轮取**最新对手价 ± 3 跳**、只报剩余手数，撤干净才报下一轮；撤不掉立即停手，绝不补单防超量
-- **只保留先平后开**：去掉 `ROLLOVER_CLOSE_FIRST` 开关，固定「撤单 → 平旧 → 开新」；失败只剩三种收场（补回旧仓 / 补满新腿 / 停策略人工接管）
-- **委托被拒 / 超量成交必报**：`REJECTED` 每腿只报一次、失败文案带「其中 N 轮被拒」；`filled > remaining` 抛 `OverfillError` 直接停策略，不做自动回滚
-- **订单延迟口径重做**：`orders.queue_delay_ms`（发单 → 首个非 `SUBMITTING` 回报）与 `cancel_delay_ms`（撤单 → `CANCELLED`），删掉语义混乱的 `trades.delay_ms`；两个缓存不随挂单清理，避免成交事件先清导致延迟丢失
-- **CTP 发单锁**：`CtpTdApi.send_order()` 里 `order_ref += 1` 非原子，多线程并发会撞号；`run_cta._patch_ctp_push_handlers()` 加模块级锁（幂等安装）
-- **双账户订单去重修正**：`/orders`、`/orders/stats`、`/orders/daily_freq` 的「取最新状态」改按 `(account, vt_orderid)` 分组，两账户 `vt_orderid` 撞号时不再互相吞单
-- **平仓无匹配不计盈亏**：平仓成交找不到开仓批次（或批次不足）时只告警并跳过，绝不拿账户成本价硬凑；差额由收盘对账暴露
-- **文档**：`docs/` 重写为 15 篇（0 交易所规则 → 14 策略加密），覆盖 K 线合成、交易日判断、主力连续、移仓、通知、飞书控制、监控库、盈亏统计、Windows 运行、Linux 部署
-
-## 📝 v0.2.2 更新（2026-11）
-
-- **结算价入库（settlements）**：新增按账户区分的 `settlements` 表；启动时用交易所日线（akshare `get_futures_daily`）取上一交易日结算价，写库并推送手机，失败自动回退 CTP 持仓成本价
-- **盈亏双口径**：策略累计盈亏 = Σ trade_rounds（开仓价）+ 浮动（开仓价）；日内权益曲线 = 当日已实现 + 浮动（都按昨结算逐日盯市）。两套数字各司其职，不再混用
-- **飞书控制按账户（可分别启停）**：实盘/模拟盘各一个自建应用、各占一个端口（`feishu_port`，默认 3000/3001），@谁控谁；两个账户是两个独立父进程，**停实盘不影响模拟盘，反之亦然**；指令里写错账户只提示不执行
-- **保证金率走 openctp**：启动时从 `dict.openctp.cn/instruments` 拉全市场合约保证金率（多/空分别取，合约缺失按品种中位数），账户卡不再写死 8%；拉取失败自动兜底并在日志里提示；镜像地址可用环境变量 `OPENCTP_INSTRUMENTS_URL` 覆盖
-- **手动停止持久化**：`@机器人 停止` 写 `.vntrader/.manual_stop`，systemd 拉起后仍保持停止，需显式 `重启`
-- **稳定性**：通知改异步队列（交易线程零阻塞）、事件线程看门狗（300 秒无 CTP 事件自动重启）、三个事件 handler 异常兜底
-- **清理**：`scripts/cleanup_monitor.py` 增加 `settlements` 清理（保留每账户每合约最新一条）
-- **换月表自更新闭环**：新增 `scripts/rollover_check.py`（约 20 秒确认主力有没有变）+ `vnpy_domestic/rollover/daily.py`（只取最近 12 天日线、只更新在交易的品种，约 3 秒）+ `rollover_daily.bat`；`run_cta.py` 内置守护线程每交易日 17:30 直接跑 daily（内部先查主力再增量写表），成功/失败都推飞书。每次 akshare 调用带超时（默认 45 秒，`--timeout` 可调）：网络卡死时跳过该交易所的品种、`data_through` 不前进，不会把守护线程拖住。不再依赖回测仓 `daily.py`，也不再依赖 git 分发（回测仓生成仍可作基线）
-- **策略级持仓归属**：CTP 持仓没有策略标签，移仓手数改以本策略 `strategy_lots` 批次为准（`_strategy_position`），账户总量只做 `>=` 校验；同一合约跑多个**同向**策略不再互相吃仓。**锁仓（同合约同时持多空）不支持自动移仓**——会被判定为双向持仓跳过并告警，需手工处理；启动时检测到同合约多策略也会推告警
-- **平仓通知带开仓批次**：平仓消息里逐条列出「手数 / 开仓价 / 开仓时间 / 持有时间 / 该批盈亏」
-- **换月表提醒口径修正**：提醒时刻 15:10 → **18:00**（放到 17:30 自动更新之后），判据从「未覆盖当天」改成「落后超过 3 个自然日」——之前每个交易日、每个周一、每个节后首日都会误报
-- **代码规范**：新增 `[tool.ruff]` 配置（line-length 100，select E/F/I/UP/B/SIM/RUF/PIE/ISC），`ruff check` 从 162 条收到 34 条；补 `tests/test_multi_strategy.py`（同合约多策略移仓）
 
 ---
 
@@ -84,99 +52,6 @@
 锁仓类策略请**手工移仓**，或拆到两个 CTP 账户 / 同品种不同月份。细节见 [docs/5_自动移仓换月.md](docs/5_自动移仓换月.md) 与 [docs/10_人工开关仓的影响.md](docs/10_人工开关仓的影响.md)。
 
 各模块的职责与文件清单见下面「功能模块」与「项目结构」。
-
----
-
-## 📚 文档
-
-15 篇，按「先看懂规则 → 再看懂实现 → 最后部署」排列，每篇都能独立读。README 只讲结论，细节都在这些文档里：
-
-| 文档 | 内容 |
-|:--|:--|
-| [docs/0_交易所的规则.md](docs/0_交易所的规则.md) | 六大交易所的交易/交割/强平规则 |
-| [docs/1_tick数据与k线合成器.md](docs/1_tick数据与k线合成器.md) | tick 过滤、`MyBarGenerator`、各交易所成交时段 |
-| [docs/2_akshare与vnpy合成K线差异.md](docs/2_akshare与vnpy合成K线差异.md) | akshare 的时间轴/根数与 vnpy 的差异 |
-| [docs/3_父进程交易区间判断.md](docs/3_父进程交易区间判断.md) | 交易日判断、子进程启停、交易日历 |
-| [docs/4_主力连续合约.md](docs/4_主力连续合约.md) | 主力判定、换月表 `rollover.json`、后复权 |
-| [docs/5_自动移仓换月.md](docs/5_自动移仓换月.md) | 移仓全流程、追单、失败收场、串行与看门狗 |
-| [docs/6_钉钉飞书通知.md](docs/6_钉钉飞书通知.md) | 通知通道、队列、回环保护、事件清单 |
-| [docs/7_飞书启停机器人.md](docs/7_飞书启停机器人.md) | 自建应用机器人：创建、双账户、指令、排错 |
-| [docs/8_数据库与web端监控.md](docs/8_数据库与web端监控.md) | 三个 SQLite、写入模型、REST/WS、更新频率对照 |
-| [docs/9_订单与盈亏统计.md](docs/9_订单与盈亏统计.md) | `vt_orderid`、状态流转、延迟口径、两套盈亏、收盘对账 |
-| [docs/10_人工开关仓的影响.md](docs/10_人工开关仓的影响.md) | 手工开平仓后账本/今昨仓/盈亏会怎么偏、怎么查 |
-| [docs/11_win运行.md](docs/11_win运行.md) | Windows：环境、目录、配置、实盘/模拟盘运行、Web 端 |
-| [docs/12_linux部署.md](docs/12_linux部署.md) | Ubuntu：systemd、nginx、凭证、端口、验证与坑 |
-| [docs/13_策略书写指南.md](docs/13_策略书写指南.md) | 高周期（15/30/60m）策略写法与初始化要求 |
-| [docs/14_策略加密.md](docs/14_策略加密.md) | Cython 把策略编译成 `.pyd` / `.so` |
-
----
-
-## 🚀 安装
-
-```bash
-cd vnpy-domestic
-pip install -e .
-```
-
-Python ≥ 3.10（推荐 3.11 / 3.12），依赖（含 `web_backend` 用的 fastapi / uvicorn）全由 `pyproject.toml` 声明，一条装齐；`-e` 改源码不用重装。
-
-**分平台完整步骤见文档**：
-
-- Windows → [docs/11_win运行.md](docs/11_win运行.md)：环境、建账户目录、账户配置、实盘/模拟盘运行、Web 端
-- Linux → [docs/12_linux部署.md](docs/12_linux部署.md)：conda、systemd、nginx、凭证注入、验证与坑
-
----
-
-## ⚙️ 配置
-
-每个账户目录一份，四个地方：
-
-| 配什么 | 放哪 | 详见 |
-|:--|:--|:--|
-| 实盘凭证 | 环境变量 `CTP_USER` / `CTP_PASSWORD` / `CTP_BROKER` / `CTP_TD_SERVER` / `CTP_MD_SERVER` / `CTP_APPID` / `CTP_AUTHCODE`（不落盘） | `11_win运行.md` §4.1、`12_linux部署.md` §5.4 |
-| simnow 凭证、通知、飞书控制 | `.vntrader/secrets.yaml` | `6_钉钉飞书通知.md`、`7_飞书启停机器人.md`、`11_win运行.md` §4.2 |
-| 策略清单与参数 | `.vntrader/cta_strategy_setting.json` | `11_win运行.md` §4.3、`13_策略书写指南.md` |
-| 数据源 | `.vntrader/vt_setting.json`（`datafeed.name: akshare`） | `11_win运行.md` §4.4 |
-
-两条注意：
-
-- **启动前先 `cd` 到账户目录**：`.vntrader`、`strategies`、`.manual_stop` 全按 **cwd** 找，跑错目录会读到别的账户配置；
-- **合约代码格式**：SHFE/INE/DCE/GFEX 小写 2 位（`rb2610.SHFE`）、CZCE 大写 **1 位**年份（`MA610.CZCE`）、CFFEX 大写 2 位（`IF2609.CFFEX`）。写错会订阅失败，但 `add_strategy` 会调 `normalize_vt_symbol` 自动纠正并写回配置。
-
----
-
-## ▶️ 运行
-
-```bash
-python run_cta.py
-```
-
-启动后自动执行：
-
-```
-父进程 run_parent()
-├─ 📅 更新交易时段（run_and_save）
-├─ 等待交易时段到来
-│
-├─ 🟢 交易时段 → 启动子进程 run_child()
-│   ├─ 📡 连接 CTP
-│   ├─ 🏗️  初始化 MainEngine + RolloverCtaEngine
-│   ├─ ⏳ 等待合约数据（sleep 40，CTP 连接）
-│   ├─ 📂 加载策略配置（init_engine 内部调用 load_strategy_data）
-│   ├─ 🔄 初始化策略 + 换月检查（init_all_strategies → rollover summary）
-│   ├─ ▶️  启动策略（start_all_strategies）
-│   ├─ 📱 推送启动通知 + 账户报告（含系统硬件信息）
-│   └─ 🔄 交易循环（每 10s 检查，账户报告由 REPORT_INTERVAL 控制）
-│
-├─ 🔴 非交易时段 → 等待子进程自退出
-│   └─ 超时 → terminate
-│
-└─ ⚠️ 子进程崩溃 → 自动重启（最多 5 次）
-```
-
-`run_parent()` 先确认环境变量存在，然后 `run_and_save()` 更新交易时段，最后按 `check_trading_period()` 的时段判断启停子进程。子进程内 `load_ctp_setting()` 在函数内读取环境变量，避免 Windows spawn 的模块级重入问题。
-
-> **服务器上跑**：systemd 守护 + 凭证注入的做法见 [docs/12_linux部署.md](docs/12_linux部署.md)；本机四窗口的日常启动见 [docs/11_win运行.md](docs/11_win运行.md) 第 7 节。
 
 ---
 
@@ -292,7 +167,74 @@ python run_cta.py
 
 ---
 
-## 🛡️ 守护进程
+## 🚀 安装
+
+```bash
+cd vnpy-domestic
+pip install -e .
+```
+
+Python ≥ 3.10（推荐 3.11 / 3.12），依赖（含 `web_backend` 用的 fastapi / uvicorn）全由 `pyproject.toml` 声明，一条装齐；`-e` 改源码不用重装。
+
+**分平台完整步骤见文档**：
+
+- Windows → [docs/11_win运行.md](docs/11_win运行.md)：环境、建账户目录、账户配置、实盘/模拟盘运行、Web 端
+- Linux → [docs/12_linux部署.md](docs/12_linux部署.md)：conda、systemd、nginx、凭证注入、验证与坑
+
+---
+
+## ⚙️ 配置
+
+每个账户目录一份，四个地方：
+
+| 配什么 | 放哪 | 详见 |
+|:--|:--|:--|
+| 实盘凭证 | 环境变量 `CTP_USER` / `CTP_PASSWORD` / `CTP_BROKER` / `CTP_TD_SERVER` / `CTP_MD_SERVER` / `CTP_APPID` / `CTP_AUTHCODE`（不落盘） | `11_win运行.md` §4.1、`12_linux部署.md` §5.4 |
+| simnow 凭证、通知、飞书控制 | `.vntrader/secrets.yaml` | `6_钉钉飞书通知.md`、`7_飞书启停机器人.md`、`11_win运行.md` §4.2 |
+| 策略清单与参数 | `.vntrader/cta_strategy_setting.json` | `11_win运行.md` §4.3、`13_策略书写指南.md` |
+| 数据源 | `.vntrader/vt_setting.json`（`datafeed.name: akshare`） | `11_win运行.md` §4.4 |
+
+两条注意：
+
+- **启动前先 `cd` 到账户目录**：`.vntrader`、`strategies`、`.manual_stop` 全按 **cwd** 找，跑错目录会读到别的账户配置；
+- **合约代码格式**：SHFE/INE/DCE/GFEX 小写 2 位（`rb2610.SHFE`）、CZCE 大写 **1 位**年份（`MA610.CZCE`）、CFFEX 大写 2 位（`IF2609.CFFEX`）。写错会订阅失败，但 `add_strategy` 会调 `normalize_vt_symbol` 自动纠正并写回配置。
+
+---
+
+## ▶️ 运行
+
+```bash
+python run_cta.py
+```
+
+启动后自动执行：
+
+```
+父进程 run_parent()
+├─ 📅 更新交易时段（run_and_save）
+├─ 等待交易时段到来
+│
+├─ 🟢 交易时段 → 启动子进程 run_child()
+│   ├─ 📡 连接 CTP
+│   ├─ 🏗️  初始化 MainEngine + RolloverCtaEngine
+│   ├─ ⏳ 等待合约数据（sleep 40，CTP 连接）
+│   ├─ 📂 加载策略配置（init_engine 内部调用 load_strategy_data）
+│   ├─ 🔄 初始化策略 + 换月检查（init_all_strategies → rollover summary）
+│   ├─ ▶️  启动策略（start_all_strategies）
+│   ├─ 📱 推送启动通知 + 账户报告（含系统硬件信息）
+│   └─ 🔄 交易循环（每 10s 检查，账户报告由 REPORT_INTERVAL 控制）
+│
+├─ 🔴 非交易时段 → 等待子进程自退出
+│   └─ 超时 → terminate
+│
+└─ ⚠️ 子进程崩溃 → 自动重启（最多 5 次）
+```
+
+`run_parent()` 先确认环境变量存在，然后 `run_and_save()` 更新交易时段，最后按 `check_trading_period()` 的时段判断启停子进程。子进程内 `load_ctp_setting()` 在函数内读取环境变量，避免 Windows spawn 的模块级重入问题。
+
+> **服务器上跑**：systemd 守护 + 凭证注入的做法见 [docs/12_linux部署.md](docs/12_linux部署.md)；本机四窗口的日常启动见 [docs/11_win运行.md](docs/11_win运行.md) 第 7 节。
+
+### 双进程与自动重启
 
 `run_cta.py` 采用父子双进程。父进程按交易时段启停子进程，子进程崩溃自动重启（最多 5 次）。交易时段判断：周一~周五 8:45–15:01 或 20:45–次日 2:45，周六凌晨延续夜盘，周日晚 20:45 后准备开盘。
 
@@ -382,92 +324,9 @@ python scripts/cleanup_monitor.py --vacuum       # 删完回收磁盘（需交�
 
 ## 🗂️ 项目结构
 
-整个仓库分三层：**交易核心**（`vnpy_domestic/`）、**监控后端**（`web_backend/`）、**运维与测试**（`scripts/`、`tests/`）。
-交易进程只管往下写库，后端只管往上读库——两边不 import 对方的运行时代码，后端只借 `monitor/` 的 ORM 模型定义，所以**停掉交易进程，面板照样能查历史**。
+三层（交易核心 `vnpy_domestic/`、监控后端 `web_backend/`、运维与测试 `scripts/` + `tests/`）、每个文件干什么、换月表怎么来、测试覆盖什么——统一放在 [docs/15_项目结构.md](docs/15_项目结构.md)。
 
-依赖方向是单向的：`domain/` 最底层（纯规则，不依赖任何子包），`pnl/`、`datafeed/` 依赖它，`monitor/` 再往上，`notify/` 依赖 `config` + `monitor`，`rollover/` 依赖 `domain`/`execution`/`notify`，最顶上的 `RolloverCtaEngine/` 负责把这一切编排起来。
-
-### 顶层
-
-```
-vnpy-domestic/
-├── run_cta.py                ← 实盘入口：父进程（守护/启停/飞书控制）+ 子进程（CTP/引擎/策略）
-├── pyproject.toml            ← 依赖与打包，packages 同时含 vnpy_domestic* / web_backend*
-├── README.md
-├── .vntrader/                ← 配置模板（*.example 入库，真实文件 gitignore）
-├── data/
-│   └── rollover.json         ← 换月复权表（回测仓生成，84 个品种 / 447 KB）
-├── docs/                     ← 15 篇文档（索引见上面「文档」）
-├── scripts/                  ← 4 个运维脚本（见下）
-├── strategies/               ← 示例策略：dual_ma.py、short_dual_ma.py
-├── tests/                    ← 10 个 pytest 文件（见下）
-├── web_backend/              ← 监控后端（FastAPI，与交易核心同仓库）
-└── vnpy_domestic/            ← 主包，按职责分包
-    ├── config.py             ← secrets.yaml 查找、监控库路径
-    ├── domain/               ← 纯规则：交易日历、交易时段、合约代码
-    ├── execution/            ← 下单与持仓：broker 发单、positions 拆分/归属
-    ├── pnl/                  ← 盈亏计算：批次平仓、浮动盈亏两套口径
-    ├── rollover/             ← 换月：读表、打包更新、移仓状态机
-    ├── monitor/              ← 监控库：三库模型、写入线程、快照投影
-    ├── notify/               ← 通知：发送通道 + 文案模板
-    ├── feishu/               ← 飞书控制：HTTP 回调 + 指令解析
-    ├── datafeed/             ← 数据源：akshare、openctp 保证金、结算价
-    ├── trader/               ← 兼容壳：旧 import 路径 re-export 新实现
-    └── RolloverCtaEngine/    ← 引擎实现（换月 + 通知 + 盈亏 + 断连监控）
-```
-
-### `vnpy_domestic/`：每个文件干什么
-
-`config.py` 是全项目找配置的唯一入口：`secrets.yaml` 按「当前账户目录 → 仓库 → 家目录」的顺序查找，监控库默认落在「仓库的上一级」。
-
-| 目录 | 文件 | 作用 |
-|:--|:--|:--|
-| `domain/` | `calendar.py` | 交易日历：是否交易日、上一交易日、节假日归属（夜盘 20:00 后算下一交易日） |
-| | `sessions.py` | 交易时段表：是否盘中、是否集合竞价、移仓窗口判断（纯函数，可单测） |
-| | `contracts.py` | 合约代码规范化：CZCE 补年份（`MA610`→`MA2610`）、大小写、品种提取 |
-| `execution/` | `broker.py` | 统一发单/撤单入口：超价、夹涨跌停、发单时刻记录（算延迟用） |
-| | `positions.py` | 持仓拆分与归属：平今/平昨拆分、`strategy_position` 按批次算本策略手数、CTP 净持仓拆分 |
-| `pnl/` | `lots.py` | `settle_close`：按六交易所规则从批次队列里平仓，返回点差与逐笔明细 |
-| | `metrics.py` | `floating_entry`（开仓价口径）、`floating_mtm`（逐日盯市）、持仓时长格式化 |
-| `rollover/` | `table.py` | 读 `rollover.json`：热加载、`data_through` 过期检查、取某品种当前主力与复权因子 |
-| | `resolver.py` | 引擎侧的"当前主力"解析（缓存 + 失效重读） |
-| | `core.py` | 主力判定纯函数：OI 选主、防抖、交割过滤、复权因子计算（与回测仓同算法） |
-| | `update.py` | 整份重建换月表（拉 2~4 个月日线，按交易所全合约） |
-| | `daily.py` | 每日增量更新：只取最近 12 天、只更新在跑的品种，原子替换并推进 `data_through` |
-| | `migration.py` | 移仓状态机：`plan` → 撤单复查 → 平旧 → 开新（追单）→ 失败收场 |
-| `monitor/` | `models.py` | `monitor.db` 10 张历史表（委托/成交/配对/账户/日盈亏/日志/合约/结算） |
-| | `realtime_models.py` | `realtime.db` 5 张当前状态表（`rt_account` …） |
-| | `market_models.py` | `market.db` 的 `klines`（1 分钟 K 线，自然键去重） |
-| | `writer.py` | `MonitorWriter`：有界队列 + 独立线程批量写，整批失败逐行重试 |
-| | `realtime.py` / `market.py` | 实时库与行情库的写线程，模式同上（UPSERT） |
-| | `repo.py` | 查询与补救封装：日盈亏累加、`trade_rounds` 汇总、启动把遗留挂单标废 |
-| | `snapshot.py` / `realtime_snapshot.py` | 定时把内存状态投影成行（账户、持仓、策略、系统），3 秒一轮 |
-| | `migrate.py` | 建表与 `user_version` 版本校验（库比代码新就拒绝启动） |
-| `notify/` | `service.py` | 钉钉/飞书发送：双队列、回环保护、`close()` 尽量发完 |
-| | `templates.py` | 全部消息文案（移仓 23 个、对账、日报、换月表……） |
-| `feishu/` | `app.py` | FastAPI 回调：验签解密、`message_id` 去重、只入队；`reply_text` 回复 |
-| | `parser.py` | `parse_command`：把「@机器人 停止/重启」翻成动作，纯函数 |
-| `datafeed/` | `akshare.py` | 1 分钟 K 线数据源（`Interval.MINUTE` 以外返回空） |
-| | `openctp.py` | 从 `dict.openctp.cn` 拉全市场保证金率（多/空分开，缺失按品种中位数） |
-| | `settlements.py` | 上一交易日结算价（逐日盯市用），失败回退 CTP 成本价 |
-| `trader/` | `newbargenerator.py` | `MyBarGenerator` 本体：竞价时间戳校正、非交易时段过滤、跨段 volume 增量 |
-| | 其余文件 | **兼容壳**：`notification_manager.py`、`position_lots.py`、`feishu_http_control.py`、`vnpy_akshare.py` 只 re-export 新位置，保留旧 import 路径 |
-| `RolloverCtaEngine/` | `RolloverCtaEngine.py` | 引擎主体：初始化换月判定、移仓编排、通知埋点、监控写库、看门狗、飞书指令执行 |
-
-### `web_backend/`：每个文件干什么
-
-后端只做两件事：把库读成 JSON、把当前状态每 3 秒推给前端。
-
-| 文件 | 作用 |
-|:--|:--|
-| `main.py` | FastAPI 应用：`lifespan` 里依次 `init_db` / `init_realtime` / `init_market`（各自 try/except）并启动广播任务；CORS、`MONITOR_API_KEY` 中间件、挂 `api` 与 `ws` 两个 router |
-| `api.py` | 30 个只读 REST 接口：实时读 `rt_*`、历史读 `monitor.db`、K 线读 `market.db`；订单类接口按 `(account, vt_orderid)` 取最新状态 |
-| `ws.py` | `build_snapshot()` 打包 5 张 `rt_*`，`broadcast_loop()` 每 3 秒广播；单客户端 5 秒超时就跳过，慢连接不拖垮整轮 |
-| `db.py` | 三个库的 engine/session：`MONITOR_DB_PATH` **必填**，`realtime.db`/`market.db` 从同目录推导，逐个 `PRAGMA WAL + busy_timeout=5000` |
-| `klines.py` | 大周期聚合：`INTERVAL_MINUTES`、`SESSION_GAP_MINUTES`（休市 gap 切段）、`bucket_start` / `session_origin` |
-| `realtime_view.py` | 把 `rt_*` ORM 行转成前端已用的字段名（与 `api._to_dict` 同一套约定） |
-| `__main__.py` | 命令行入口：`--host/--port`（默认 `127.0.0.1:8000`，也可用 `MONITOR_HOST`/`MONITOR_PORT`），起 uvicorn |
-| `__init__.py` | 导出 `monitor` 的 ORM 模型，方便外部脚本复用 |
+这里放两样平时最常查的：运维脚本、换月表的来历。
 
 ### `scripts/`（4 个运维脚本）
 
@@ -507,22 +366,64 @@ vnpy-domestic/
 
 日常由交易机**增量更新**：`rollover.daily` 只取最近 12 天日线、只更新在跑的品种，原子替换后推进 `data_through`；超过 **10 天**没更新时，引擎拒绝拿它判主力并推告警（策略继续跑在老合约上，不会换错）。
 
-### `tests/`（10 个文件，`pytest tests -q`）
+---
 
-测试全部是**纯逻辑测试**：不连 CTP、不写真实库，用假引擎和临时 SQLite 跑，几秒钟出一轮结果。
+## 📚 文档
 
-| 文件 | 覆盖 |
+16 篇，按「先看懂规则 → 再看懂实现 → 最后部署」排列，每篇都能独立读。README 只讲结论，细节都在这些文档里：
+
+| 文档 | 内容 |
 |:--|:--|
-| `test_rollover_migrate.py` | 移仓状态机（最大的一份）：先平后开、追单换价、委托被拒、超量成交、串行、看门狗 |
-| `test_adjust_factor.py` | 复权因子：预热 / 落盘 / 下单三条路径必须用同一个因子 |
-| `test_pnl.py` | 盈亏口径：结算价逐日盯市、浮动盈亏、VWAP 落库 |
-| `test_margin.py` | openctp 保证金率解析、合约/品种回退、账户保证金估算 |
-| `test_multi_strategy.py` | 同合约多策略的移仓归属（只搬自己的手数） |
-| `test_calendar.py` | 交易日历：节假日归属、上一交易日、`trading_days.csv` |
-| `test_sessions.py` | 交易时段 / 夜盘窗口：启停与移仓窗口判据 |
-| `test_klines.py` | K 线聚合纯函数 |
-| `test_kline_dedupe.py` | `klines` 自然键去重（同一根 1m bar 只留一条） |
-| `test_fixes.py` | P1 修复的回归用例 |
+| [docs/0_交易所的规则.md](docs/0_交易所的规则.md) | 六大交易所的交易/交割/强平规则 |
+| [docs/1_tick数据与k线合成器.md](docs/1_tick数据与k线合成器.md) | tick 过滤、`MyBarGenerator`、各交易所成交时段 |
+| [docs/2_akshare与vnpy合成K线差异.md](docs/2_akshare与vnpy合成K线差异.md) | akshare 的时间轴/根数与 vnpy 的差异 |
+| [docs/3_父进程交易区间判断.md](docs/3_父进程交易区间判断.md) | 交易日判断、子进程启停、交易日历 |
+| [docs/4_主力连续合约.md](docs/4_主力连续合约.md) | 主力判定、换月表 `rollover.json`、后复权 |
+| [docs/5_自动移仓换月.md](docs/5_自动移仓换月.md) | 移仓全流程、追单、失败收场、串行与看门狗 |
+| [docs/6_钉钉飞书通知.md](docs/6_钉钉飞书通知.md) | 通知通道、队列、回环保护、事件清单 |
+| [docs/7_飞书启停机器人.md](docs/7_飞书启停机器人.md) | 自建应用机器人：创建、双账户、指令、排错 |
+| [docs/8_数据库与web端监控.md](docs/8_数据库与web端监控.md) | 三个 SQLite、写入模型、REST/WS、更新频率对照 |
+| [docs/9_订单与盈亏统计.md](docs/9_订单与盈亏统计.md) | `vt_orderid`、状态流转、延迟口径、两套盈亏、收盘对账 |
+| [docs/10_人工开关仓的影响.md](docs/10_人工开关仓的影响.md) | 手工开平仓后账本/今昨仓/盈亏会怎么偏、怎么查 |
+| [docs/11_win运行.md](docs/11_win运行.md) | Windows：环境、目录、配置、实盘/模拟盘运行、Web 端 |
+| [docs/12_linux部署.md](docs/12_linux部署.md) | Ubuntu：systemd、nginx、凭证、端口、验证与坑 |
+| [docs/13_策略书写指南.md](docs/13_策略书写指南.md) | 高周期（15/30/60m）策略写法与初始化要求 |
+| [docs/14_策略加密.md](docs/14_策略加密.md) | Cython 把策略编译成 `.pyd` / `.so` |
+| [docs/15_项目结构.md](docs/15_项目结构.md) | 分层与依赖方向、目录树、`vnpy_domestic`/`web_backend` 文件级说明、脚本、换月表来历、tests |
+
+---
+
+## 📝 更新日志
+
+### v0.2.3（2026-11）
+
+- **主力连续合约**：主力判定、`data/rollover.json`（随仓库分发，`data_through` 每个交易日 17:30 由父进程守护线程推进）、后复权口径与五个复权点的定位统一整理成 `docs/4_主力连续合约.md`
+- **自动移仓换月**：有仓换月的完整链路（冻结 → 撤单复查 → 平旧 → 开新 → 切合约 → 重启策略）重写进 `docs/5_自动移仓换月.md`，配套下面几条实现改动
+- **监控后端并入本仓库**：`web_backend` 不再是独立包、不用单独 clone / 装依赖——`pip install -e .` 一并装好（`packages.find` 同时包含 `vnpy_domestic*` 与 `web_backend*`，依赖已带 fastapi / uvicorn / sqlalchemy / websockets）
+- **移仓改串行**：一次只起一个实例的移仓线程、其余排队等下一轮（不再是并发起线程），避免同品种一多一空自成交、报单集中撞柜台流控、保证金瞬时占用；新增**移仓看门狗**（`migration_watchdog_seconds`，默认 600 秒），卡死超时强制释放锁 + 停策略 + 报警，不会堵住整条队列
+- **撤单重试改追单**：每腿最多 3 轮（`ROLLOVER_CHASE_ROUNDS`），每轮取**最新对手价 ± 3 跳**、只报剩余手数，撤干净才报下一轮；撤不掉立即停手，绝不补单防超量
+- **只保留先平后开**：去掉 `ROLLOVER_CLOSE_FIRST` 开关，固定「撤单 → 平旧 → 开新」；失败只剩三种收场（补回旧仓 / 补满新腿 / 停策略人工接管）
+- **委托被拒 / 超量成交必报**：`REJECTED` 每腿只报一次、失败文案带「其中 N 轮被拒」；`filled > remaining` 抛 `OverfillError` 直接停策略，不做自动回滚
+- **订单延迟口径重做**：`orders.queue_delay_ms`（发单 → 首个非 `SUBMITTING` 回报）与 `cancel_delay_ms`（撤单 → `CANCELLED`），删掉语义混乱的 `trades.delay_ms`；两个缓存不随挂单清理，避免成交事件先清导致延迟丢失
+- **CTP 发单锁**：`CtpTdApi.send_order()` 里 `order_ref += 1` 非原子，多线程并发会撞号；`run_cta._patch_ctp_push_handlers()` 加模块级锁（幂等安装）
+- **双账户订单去重修正**：`/orders`、`/orders/stats`、`/orders/daily_freq` 的「取最新状态」改按 `(account, vt_orderid)` 分组，两账户 `vt_orderid` 撞号时不再互相吞单
+- **平仓无匹配不计盈亏**：平仓成交找不到开仓批次（或批次不足）时只告警并跳过，绝不拿账户成本价硬凑；差额由收盘对账暴露
+- **文档**：`docs/` 重写为 15 篇（0 交易所规则 → 14 策略加密），覆盖 K 线合成、交易日判断、主力连续、移仓、通知、飞书控制、监控库、盈亏统计、Windows 运行、Linux 部署
+
+### v0.2.2（2026-11）
+
+- **结算价入库（settlements）**：新增按账户区分的 `settlements` 表；启动时用交易所日线（akshare `get_futures_daily`）取上一交易日结算价，写库并推送手机，失败自动回退 CTP 持仓成本价
+- **盈亏双口径**：策略累计盈亏 = Σ trade_rounds（开仓价）+ 浮动（开仓价）；日内权益曲线 = 当日已实现 + 浮动（都按昨结算逐日盯市）。两套数字各司其职，不再混用
+- **飞书控制按账户（可分别启停）**：实盘/模拟盘各一个自建应用、各占一个端口（`feishu_port`，默认 3000/3001），@谁控谁；两个账户是两个独立父进程，**停实盘不影响模拟盘，反之亦然**；指令里写错账户只提示不执行
+- **保证金率走 openctp**：启动时从 `dict.openctp.cn/instruments` 拉全市场合约保证金率（多/空分别取，合约缺失按品种中位数），账户卡不再写死 8%；拉取失败自动兜底并在日志里提示；镜像地址可用环境变量 `OPENCTP_INSTRUMENTS_URL` 覆盖
+- **手动停止持久化**：`@机器人 停止` 写 `.vntrader/.manual_stop`，systemd 拉起后仍保持停止，需显式 `重启`
+- **稳定性**：通知改异步队列（交易线程零阻塞）、事件线程看门狗（300 秒无 CTP 事件自动重启）、三个事件 handler 异常兜底
+- **清理**：`scripts/cleanup_monitor.py` 增加 `settlements` 清理（保留每账户每合约最新一条）
+- **换月表自更新闭环**：新增 `scripts/rollover_check.py`（约 20 秒确认主力有没有变）+ `vnpy_domestic/rollover/daily.py`（只取最近 12 天日线、只更新在交易的品种，约 3 秒）+ `rollover_daily.bat`；`run_cta.py` 内置守护线程每交易日 17:30 直接跑 daily（内部先查主力再增量写表），成功/失败都推飞书。每次 akshare 调用带超时（默认 45 秒，`--timeout` 可调）：网络卡死时跳过该交易所的品种、`data_through` 不前进，不会把守护线程拖住。不再依赖回测仓 `daily.py`，也不再依赖 git 分发（回测仓生成仍可作基线）
+- **策略级持仓归属**：CTP 持仓没有策略标签，移仓手数改以本策略 `strategy_lots` 批次为准（`_strategy_position`），账户总量只做 `>=` 校验；同一合约跑多个**同向**策略不再互相吃仓。**锁仓（同合约同时持多空）不支持自动移仓**——会被判定为双向持仓跳过并告警，需手工处理；启动时检测到同合约多策略也会推告警
+- **平仓通知带开仓批次**：平仓消息里逐条列出「手数 / 开仓价 / 开仓时间 / 持有时间 / 该批盈亏」
+- **换月表提醒口径修正**：提醒时刻 15:10 → **18:00**（放到 17:30 自动更新之后），判据从「未覆盖当天」改成「落后超过 3 个自然日」——之前每个交易日、每个周一、每个节后首日都会误报
+- **代码规范**：新增 `[tool.ruff]` 配置（line-length 100，select E/F/I/UP/B/SIM/RUF/PIE/ISC），`ruff check` 从 162 条收到 34 条；补 `tests/test_multi_strategy.py`（同合约多策略移仓）
 
 ---
 
