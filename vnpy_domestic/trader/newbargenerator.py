@@ -60,15 +60,18 @@ class MyBarGenerator(_BarGenerator):
         kline_writer=None,
     ):
         super().__init__(on_bar, window, on_window_bar, interval, daily_end)
-        if window:
-            # 这个类重写了 update_tick 只做 1 分钟合成（竞价校正 / 时段过滤 /
-            # 跨段成交量），没有走父类的窗口聚合。原来 window>0 时窗口 bar
-            # 永远不会产出，而且不报错——实盘上等于策略静默失明。
-            raise ValueError(
-                "MyBarGenerator 目前只支持 window=0（1 分钟合成）；"
-                "需要 5/15 分钟窗口请在策略里自己用 BarGenerator(on_bar, window, "
-                "on_window_bar) 或者另写一个子类。"
-            )
+        # window>0 时窗口聚合仍走父类的 update_bar()（update_bar_minute_window），
+        # 本类没有重写它，能力是完整的；update_tick 只负责合成 1 分钟 bar。
+        #
+        # 正确用法（实盘与回测同一份策略代码，靠的都是 update_bar 这一条路径）：
+        #     self.bg = MyBarGenerator(self.on_bar, self.bg_window, self.on_bg_bar)
+        #     def on_bar(self, bar):
+        #         self.bg.update_bar(bar)      # 1 分钟 bar -> bg_window 分钟 bar
+        #
+        # 只传 window 而不自己调 update_bar 的写法，窗口 bar 不会产出。v0.2.3
+        # 曾用 raise 禁止 window>0 来防这种误用，但 DynamicDonchian 正是上面这种
+        # "传 window + 自己调 update_bar" 的合法用法，禁止它会导致实盘策略在
+        # 构造阶段直接抛异常、整个 CTA 引擎起不来（2026-11-29 回归）。
         self.enable_trading_filter: bool = enable_trading_filter
         self.kline_writer = kline_writer      # optional callback(BarData) for Kline 落库
 
