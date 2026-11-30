@@ -47,7 +47,8 @@ vnpy 自带的 `BarGenerator` 只做"按分钟切分 + 累加成交量"，实盘
 | 非交易时段的脏 tick（收盘后数据、串流） | 照单全收 | 按 `trading_times.csv` 过滤掉 |
 | 跨段累计量回退（换交易日 / 进程重启） | `if tick.volume > last_tick.volume` 不成立就**静默不累加**，也不重置基准 | 检测到回退就丢掉基准，走"第一笔"分支 |
 
-代价是：**重写之后不再走父类的窗口聚合**，所以只产出 1 分钟 bar（见第 3 节的 `window` 保护）。
+代价是：**重写之后 `update_tick` 不再调父类的窗口聚合**，只产出 1 分钟 bar。
+窗口聚合要靠继承来的 `update_bar()`，并且由策略在 `on_bar` 里显式喂一次（见第 3.1 节）。
 
 ---
 
@@ -63,9 +64,10 @@ class MyBarGenerator(_BarGenerator):
                  interval=Interval.MINUTE, daily_end=None,
                  enable_trading_filter=True, kline_writer=None):
         super().__init__(on_bar, window, on_window_bar, interval, daily_end)
-        if window:
-            raise ValueError("MyBarGenerator 目前只支持 window=0（1 分钟合成）；"
-                             "需要 5/15 分钟窗口请自己用 BarGenerator")
+        # update_tick 只合成 1 分钟 bar；window>0 时窗口聚合由继承的 update_bar() 完成，
+        # 需要策略在 on_bar 里把 1 分钟 bar 再喂一次：
+        #     self.bg = MyBarGenerator(self.on_bar, self.bg_window, self.on_bg_bar)
+        #     def on_bar(self, bar): self.bg.update_bar(bar)
         self.enable_trading_filter = enable_trading_filter
         self.kline_writer = kline_writer      # 可选回调：bar 收尾时落库
 ```
@@ -74,13 +76,35 @@ class MyBarGenerator(_BarGenerator):
 |:--|:--|:--|
 | `self.bar` | 正在拼的 1 分钟 bar；`None` 表示还没开始 | `update_tick` 建/更新；`reset` 收尾 |
 | `self.last_tick` | 上一笔 tick，成交量差分基准 | 每笔末尾赋值；量回退时置 `None` |
-| `self.window_bar` | 父类的窗口 bar | 本类不产出，`reset` 时清空 |
+| `self.window_bar` | 父类的窗口 bar（`window>0` 时有值） | 由继承的 `update_bar` 维护；`reset` 时清空 |
 
 | 方法 | 作用 |
 |:--|:--|
 | `update_tick(tick)` | 唯一入口，见第 4 节 |
 | `reset()` | 收尾当前 bar 并清空全部状态（换月切合约时调用） |
 | `_first_tick_delta(tick)` | 没有 `last_tick` 时，这一笔该记多少量 |
+| `update_bar(bar)` | **继承自父类**，`window>0` 时把 1 分钟 bar 聚合成窗口 bar |
+
+### 3.1 窗口聚合（`window > 0`）
+
+`MyBarGenerator` 没有重写 `update_bar()`，窗口聚合用的是 vnpy 的
+`update_bar_minute_window()`：按 `(minute + 1) % window == 0` 攒 `window_bar`，
+窗口满了回调 `on_window_bar`。
+
+区别只在**谁触发**：父类的 `update_tick` 合成 1 分钟 bar 后会自己调 `update_bar`；
+本类为了做竞价校正 / 时段过滤 / 成交量差分重写了 `update_tick`，**不会自动调**，
+所以策略要自己接一下：
+
+```python
+self.bg = MyBarGenerator(self.on_bar, self.bg_window, self.on_bg_bar)
+
+def on_bar(self, bar: BarData) -> None:
+    self.bg.update_bar(bar)     # 1 分钟 -> bg_window 分钟
+```
+
+> 只传 `window` 而不调 `update_bar`，窗口 bar 不会产出（不报错）。
+> v0.2.3 曾用 `raise` 禁止 `window>0` 来防这种误用，结果把 DynamicDonchian
+> （正是上面这种合法用法）在构造阶段挡死，已回退为「允许 + document」.
 
 ---
 
@@ -444,6 +468,6 @@ SESSION_GAP_MINUTES = 15      # 相邻 1 分钟间隔 ≥15 分钟 = 换了交�
 2. **09:00 丢竞价是"子进程每天 08:45 重启"的代价**：内存里没有夜盘最后一个 tick。若改成连续跑过夜，竞价自然保留。
 3. **`trading_times.csv` 是硬依赖**：新增品种必须让启动流程先更新它，否则 21:00 首根会丢竞价（但不会放大）。
 4. **竞价 tick 的 `datetime` 是原地改写的**，行情缓存里的 tick 也会跟着变。
-5. **只做 1 分钟**：构造时 `window > 0` 会直接抛错；要 5/15 分钟请在策略里自己用 vnpy 的 `BarGenerator`，或另写子类并补上窗口聚合。
+5. **`update_tick` 只做 1 分钟**：`window > 0` 时窗口聚合走继承的 `update_bar()`，策略必须在 `on_bar` 里自己喂一次（`self.bg.update_bar(bar)`）；只传 `window` 而不调 `update_bar` 的话窗口 bar 不会产出。
 6. **历史数据不自动修复**：部署前写进去的异常首根需要单独清理。
 7. 自查：09:00 首根的量级应与 21:00 首根、以及平时 1 分钟相当；若出现几十万手，说明进程没加载到新代码或 CSV 缺品种。
