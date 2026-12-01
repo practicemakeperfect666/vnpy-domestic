@@ -154,11 +154,15 @@ def variety_of_code(code: str) -> str:
 
 def fetch_exchange(market: str, start: date, end: date) -> dict[str, dict[date, core.DayClose]]:
     """一个交易所的全部合约日线。返回 {contract: {day: DayClose}}。"""
+    # akshare 1.20.31 起 get_futures_daily 改名为 futures_daily
+    daily_fn = getattr(ak, "futures_daily", None) or getattr(ak, "get_futures_daily", None)
+    if daily_fn is None:
+        return {}
     df = _with_timeout(
-        lambda: ak.get_futures_daily(start_date=start.strftime("%Y%m%d"),
-                                     end_date=end.strftime("%Y%m%d"), market=market),
+        lambda: daily_fn(start_date=start.strftime("%Y%m%d"),
+                         end_date=end.strftime("%Y%m%d"), market=market),
         FETCH_TIMEOUT,
-        f"get_futures_daily({market})",
+        f"futures_daily({market})",
     )
     out: dict[str, dict[date, core.DayClose]] = {}
     if df is None or len(df) == 0:

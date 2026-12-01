@@ -54,25 +54,73 @@
 
 ## 3. 环境准备
 
+### 3.1 先装 conda（没装才做）
+
+交易和后端共用**同一个** conda 环境；§5.2 / §6.2 的 unit 里把解释器写死成 `/home/ubuntu/miniconda3/envs/vnpy/bin/python`，所以 **conda 就装到 `/home/ubuntu/miniconda3`**（装到别的前缀、或环境名不叫 `vnpy`，两处 `ExecStart` 要一起改）。
+
+```bash
+cd /home/ubuntu
+
+# Miniconda 安装包（清华镜像；官方地址 https://repo.anaconda.com/miniconda/）
+wget https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda/Miniconda3-latest-Linux-x86_64.sh
+
+# -b 全自动（不问 license、不改 shell）；-p 指定安装前缀
+bash Miniconda3-latest-Linux-x86_64.sh -b -p /home/ubuntu/miniconda3
+
+# 让交互式 shell 能直接用 conda 命令
+/home/ubuntu/miniconda3/bin/conda init bash
+source ~/.bashrc            # 或直接重开一个终端
+
+conda --version             # 有输出即装好
+```
+
+> `-b` 不会自动配置 shell，必须手动跑一次 `conda init bash`，否则只有绝对路径能用。
+> systemd 不读 `~/.bashrc`、也没有 `conda activate` 这回事，所以 unit 里一律写 **python 的绝对路径**。
+> 已经装过 Anaconda/Miniconda 的机器（`which conda` 有输出）跳过本节，只确认前缀是不是 `/home/ubuntu/miniconda3`，不一致就按 §10 改 unit。
+
+### 3.2 建环境、取代码、装依赖
+
 ```bash
 # conda 环境（Python 3.12 实测；交易与后端共用同一个环境）
+conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main
+conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r
 conda create -n vnpy python=3.12 -y
 conda activate vnpy
 
 # 代码
 cd /home/ubuntu
-sudo git clone <本仓库地址> vnpy-domestic
+sudo git clone https://github.com/practicemakeperfect666/vnpy-domestic.git vnpy-domestic
 sudo chown -R ubuntu:ubuntu vnpy-domestic
 cd vnpy-domestic
+
+# vnpy_ctp 在 Linux 没有预编译 wheel，pip 会拉源码现场编译 → 先装 C++ 工具链
+sudo apt update && sudo apt install -y build-essential
 
 # 依赖（一条装齐：vnpy / vnpy_ctp / vnpy_ctastrategy / vnpy_sqlite /
 #       numpy / pandas / akshare / requests / psutil / pyyaml /
 #       lark-oapi / fastapi / uvicorn / sqlalchemy / websockets）
+# -i 是腾讯云内网镜像；不是腾讯云的机器换成 https://mirrors.aliyun.com/pypi/simple
 pip install -e . -i https://mirrors.tencentyun.com/pypi/simple
 
 # 库目录
 mkdir -p /home/ubuntu/vnpy-data
 ```
+
+> 首次 `pip install` 会从源码编译 `vnpy_ctp`（Linux 无 wheel），2 核机器约 3–8 分钟，CPU 打满属正常；内存不足 2 GB 先加 swap，否则 g++ 被 OOM 杀掉，报 `Killed signal terminated program cc1plus`。
+> 编出来的 wheel 只对当前 Python 版本有效，重建环境要重编；想省时间先存一份：`pip wheel vnpy_ctp -w ~/wheels --no-deps`，之后 `pip install -e . -f ~/wheels`。
+> TA-Lib 不用单独装：`vnpy` 4.5.0 的依赖里就带 `ta-lib>=0.6.4`，`pip install -e .` 会顺带装上（Linux 有现成 wheel，不触发编译）。
+> `akshare` 限了 `>=1.18,<1.21`：1.20 起它批量改接口名（`futures_zh_minute_sina`→`futures_zh_min_sina`、`get_futures_daily`→`futures_daily`、`tool_trade_date_hist_sina`→`calendar_trade_date_hist_sina`），代码已做新旧名兼容，别让它跨大版本漂。
+
+**验证**（`pip` 装进的是当前激活的那个环境，别在 base 里装）：
+
+```bash
+which python                                        # 应为 /home/ubuntu/miniconda3/envs/vnpy/bin/python
+python -V                                           # Python 3.12.x
+python -c "import vnpy, vnpy_ctp, vnpy_ctastrategy; print('ok')"
+/home/ubuntu/miniconda3/envs/vnpy/bin/python -V     # unit 里用的就是这个解释器
+```
+
+> 新版 conda 首次用默认频道会要求接受服务条款；`conda create` 报 `Terms of Service have not been accepted` 时，按提示跑一次 `conda tos accept --override-channels --channel <提示里的频道地址>` 再重试（或改用 `-c conda-forge`）。
 
 **Node.js** 只在“服务器上构建前端”时需要（方式 A）；用本地构建或提交 dist 就不用装。
 
@@ -91,9 +139,10 @@ mkdir -p /home/ubuntu/vnpy-data
 ```bash
 conda install -n base -c conda-forge nodejs=22      # 只需装一次
 cd /home/ubuntu
-sudo git clone <前端仓库地址> web-frontend
+sudo git clone https://github.com/practicemakeperfect666/web-frontend.git web-frontend
 sudo chown -R ubuntu:ubuntu web-frontend
 cd web-frontend
+sudo apt install npm
 npm config set registry https://registry.npmmirror.com
 npm install
 npm run build          # 产物在 web-frontend/dist
@@ -163,7 +212,62 @@ WantedBy=multi-user.target
 
 ### 5.3 systemd：模拟盘
 
-同结构，改三处：`Description`、`WorkingDirectory=/home/ubuntu/simnow`、`Environment=CTP_MODE=simnow`，文件名 `vnpy-trade-sim.service`。
+```bash
+sudo nano /etc/systemd/system/vnpy-trade-sim.service
+```
+
+```ini
+[Unit]
+Description=vnpy-domestic simnow trading
+After=network.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/simnow
+Environment=CTP_MODE=simnow
+# 两个账户必须指向同一个库目录，面板才会同时显示 real / simnow
+Environment=MONITOR_DB_PATH=/home/ubuntu/vnpy-data/monitor.db
+# 模拟盘凭证在 simnow/.vntrader/secrets.yaml，这里不要填 CTP_USER 之类
+ExecStart=/home/ubuntu/miniconda3/envs/vnpy/bin/python ../vnpy-domestic/run_cta.py
+Restart=always
+KillMode=mixed
+TimeoutStopSec=150
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+和 §5.2 的实盘 unit 逐行对一遍，实际只有这几处不同：
+
+| 项 | 实盘 `vnpy-trade-real` | 模拟盘 `vnpy-trade-sim` |
+|:--|:--|:--|
+| 文件名 | `vnpy-trade-real.service` | `vnpy-trade-sim.service` |
+| `Description` | `... real trading` | `... simnow trading` |
+| `WorkingDirectory` | `/home/ubuntu/real` | `/home/ubuntu/simnow` |
+| `CTP_MODE` | `real` | `simnow` |
+| 凭证来源 | `systemctl set-environment` 注入（§5.4） | `.vntrader/secrets.yaml` 的 `simnow_user` / `simnow_password` |
+| 飞书控制端口 | 3000 | 3001（`secrets.yaml` 的 `feishu_port` 可覆盖） |
+
+`CTP_MODE` 不只是个名字，它决定两件事：
+
+- **凭证从哪读**：`run_cta.py:88-108` 里 `mode == "simnow"` 时只认 `secrets.yaml`，经纪商/服务器/产品名/授权码全部写死（`9999`、`182.254.243.31:30003`、`182.254.243.31:30013`、`simnow_client_test`、`0000000000000000`）。所以在这个 unit 里加 `CTP_USER=` 之类的 `Environment=` **完全无效**，别白费劲；
+- **库里的账户名**：`RolloverCtaEngine.py:122` 直接拿 `os.getenv("CTP_MODE")` 当 `account` 列的值，面板的「实盘 / 模拟」两个 Tab 就是按它过滤的。写成 `simulation`、`SimNow` 会让数据掉进「全部」、两个 Tab 都空。
+
+启动与自启（和实盘一样，只换文件名）：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now vnpy-trade-sim
+sudo systemctl status vnpy-trade-sim          # active (running)
+sudo journalctl -u vnpy-trade-sim -f
+```
+
+启动横幅里应该能看到 `监控写库：/home/ubuntu/vnpy-data/monitor.db  [realtime.db / market.db 同目录, ...]`；配了飞书控制的话还会有一行 `飞书控制已启动（模拟盘）... 监听 <host>:3001`。
+
+> 模拟盘连的是 SimNow 7x24 环境，`Restart=always` 下随时起、随时看；实盘如果不在交易时段会一直打「等待交易时段」，那是父进程在等开盘，不是 unit 配错。
+> 两个 unit 可以同时 `enable`，互不干扰：各自的 `WorkingDirectory` 决定读哪份 `.vntrader/` 和 `strategies/`，各自的 `CTP_MODE` 决定凭证来源和写库时的账户名。
+> 只跑模拟盘一台机器**不需要**做 §5.4 的凭证注入，也不需要 `real/` 目录；见 §5.6。
 
 ### 5.4 实盘凭证注入（不落盘）
 
@@ -178,14 +282,50 @@ sudo systemctl restart vnpy-trade-real
 > 凭证放在 systemd manager 环境里（内存），**重启服务器后清空，需要重新注入**。
 > 模拟盘不用这一步——`simnow_user` / `simnow_password` 在 `secrets.yaml` 里。
 
-### 5.5 启动
+### 5.5 启动、重启、看日志
+
+首次启用：
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now vnpy-trade-real      # 或 vnpy-trade-sim
-sudo systemctl status vnpy-trade-real            # active (running)
-sudo journalctl -u vnpy-trade-real -f            # 看日志
+sudo systemctl daemon-reload                      # 改过 unit 文件必须先执行这一步
+sudo systemctl enable --now vnpy-trade-real       # 开机自启 + 立即启动；模拟盘换 vnpy-trade-sim
+sudo systemctl status vnpy-trade-real             # active (running) 即正常
 ```
+
+日常操作（`vnpy-trade-real` 换成 `vnpy-trade-sim` 就是模拟盘那套）：
+
+| 目的 | 命令 |
+|:--|:--|
+| 启动 / 停止 / 重启 | `sudo systemctl start vnpy-trade-real`、`stop`、`restart` |
+| 状态摘要 | `sudo systemctl status vnpy-trade-real` |
+| 状态 + 完整错误（不截断行） | `sudo systemctl status vnpy-trade-real -l --no-pager` |
+| 取消开机自启 | `sudo systemctl disable vnpy-trade-real` |
+| 在不在自启列表 / 活着没 | `systemctl is-enabled vnpy-trade-real`、`systemctl is-active vnpy-trade-real` |
+
+看日志（`journalctl` 读的是 systemd 日志库，不是 `/var/log` 下的文件，别去那儿找）：
+
+```bash
+sudo journalctl -u vnpy-trade-real -f             # 跟随最新，最常用
+sudo journalctl -u vnpy-trade-real -n 200         # 最近 200 行
+sudo journalctl -u vnpy-trade-real --since "10 min ago"
+sudo journalctl -u vnpy-trade-real --since today
+sudo journalctl -u vnpy-trade-real -b             # 本次开机以来
+sudo journalctl -u vnpy-trade-real -p err         # 只看 error 及以上
+sudo journalctl -u vnpy-trade-real -o cat -f      # 去掉时间戳/主机名，读起来干净
+```
+
+重启后确认没崩，三步：
+
+```bash
+sudo systemctl restart vnpy-trade-real
+sudo systemctl status vnpy-trade-real -l --no-pager
+sudo journalctl -u vnpy-trade-real -f
+```
+
+> `journalctl -f` 里按 `Ctrl+C` **只是退出日志跟随，不会停服务**。
+> 日志里反复出现 `Scheduled restart job` 说明子进程在崩循环，`-n 200` 往上翻第一条 `Traceback` 才是根因；只看最新几行往往只剩"进程已退出"。
+> 改了 `.vntrader/` 下的 `cta_strategy_setting.json` 或换了 `strategies/*.py`，**必须 `restart` 才生效**——进程只在启动时读一次；改 unit 文件则要先 `daemon-reload` 再 `restart`。
+> 日志长期不清会吃磁盘：`sudo journalctl --disk-usage` 看占用，`sudo journalctl --vacuum-time=7d` 清到只剩 7 天。
 
 ### 5.6 只跑一个账户
 
@@ -250,14 +390,27 @@ WantedBy=multi-user.target
 
 > “只读”指业务上不写交易数据，但启动时 lifespan 会依次跑 `init_db()` / `init_realtime()` / `init_market()`（各自 try/except）——**三个库都会被建表/补列**，所以别把 `MONITOR_DB_PATH` 指向不想被动到的库；某个库初始化失败只影响对应接口，进程照常起。
 
-### 6.3 启动与验证
+### 6.3 启动、重启与验证
+
+首次启用：
 
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl enable --now web-backend
-sudo systemctl status web-backend
+sudo systemctl status web-backend -l --no-pager
 curl http://127.0.0.1:8000/api/time          # 返回服务器时间 JSON 即通
 ```
+
+日常（改代码 / 改 `MONITOR_DB_PATH` / 改 unit 之后）：
+
+```bash
+sudo systemctl restart web-backend
+sudo systemctl status web-backend -l --no-pager
+sudo journalctl -u web-backend -f            # 跟随日志
+sudo journalctl -u web-backend -n 100 --since today
+```
+
+重启后先看启动横幅里那三行：`monitor.db ready` / `realtime.db ready ... schema v5` / `market.db ready`。缺哪一行就是那个库没初始化成功——lifespan 里三者各自 `try/except`，进程照常活着，但对应接口会空。最后用 `curl` 确认端口真的在听。
 
 交易进程停着也能查历史——后端独立于交易。
 

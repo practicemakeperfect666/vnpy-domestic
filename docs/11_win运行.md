@@ -1,4 +1,4 @@
-# Windows 运行
+﻿# Windows 运行
 
 > **一句话**：一个账户一个**目录**（cwd）+ 一份 `.vntrader`，各自 `python run_cta.py`；实盘/模拟盘 = 两个窗口 + 两个 `CTP_MODE`，共用同一套监控库。
 
@@ -87,8 +87,8 @@ python -c "import vnpy, vnpy_ctp, vnpy_ctastrategy; print('ok')"
 
 ```bat
 cd C:\Users\你的用户名\Desktop\vnpy
-git clone <本仓库地址> vnpy-domestic
-git clone <前端仓库地址> web-frontend      :: 前端是独立项目
+git clone https://github.com/practicemakeperfect666/vnpy-domestic.git vnpy-domestic
+git clone https://github.com/practicemakeperfect666/web-frontend.git web-frontend      :: 前端是独立项目
 ```
 
 ### 3.2 建账户目录（**要自己建**，不在仓库里）

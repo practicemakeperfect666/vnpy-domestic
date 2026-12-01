@@ -3,7 +3,8 @@
 结算价是逐日盯市的成本基准：隔夜仓按昨结算算浮动盈亏，不是按开仓价。
 
 取数策略（2026-11 实测）：
-- 首选 `ak.get_futures_daily(market=...)`，一次拿整个交易所；
+- 首选 `ak.futures_daily(market=...)`（旧名 `get_futures_daily`，akshare 1.20.31 起改名），
+  一次拿整个交易所；
 - 它对 **DCE 目前是坏的**（接口返回 HTML，JSONDecodeError），SHFE/CZCE/CFFEX 基本可用；
 - 所以拿不到或拿不全时，按合约用 `ak.futures_zh_daily_sina(symbol=...)` 补齐
   （新浪日线自带 `settle` 列，实测 DCE/SHFE/CZCE/CFFEX 都有）；
@@ -25,7 +26,11 @@ def fetch_settlement_akshare(market: str, day: str) -> list:
     """某交易所某日的 [(symbol, settle), ...]。akshare 延迟导入。"""
     import akshare as ak
 
-    df = ak.get_futures_daily(
+    # akshare 1.20.31 起 get_futures_daily 改名为 futures_daily
+    daily_fn = getattr(ak, "futures_daily", None) or getattr(ak, "get_futures_daily", None)
+    if daily_fn is None:
+        return []
+    df = daily_fn(
         start_date=day.replace("-", ""),
         end_date=day.replace("-", ""),
         market=market,
