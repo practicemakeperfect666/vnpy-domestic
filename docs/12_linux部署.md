@@ -109,7 +109,7 @@ mkdir -p /home/ubuntu/vnpy-data
 > 首次 `pip install` 会从源码编译 `vnpy_ctp`（Linux 无 wheel），2 核机器约 3–8 分钟，CPU 打满属正常；内存不足 2 GB 先加 swap，否则 g++ 被 OOM 杀掉，报 `Killed signal terminated program cc1plus`。
 > 编出来的 wheel 只对当前 Python 版本有效，重建环境要重编；想省时间先存一份：`pip wheel vnpy_ctp -w ~/wheels --no-deps`，之后 `pip install -e . -f ~/wheels`。
 > TA-Lib 不用单独装：`vnpy` 4.5.0 的依赖里就带 `ta-lib>=0.6.4`，`pip install -e .` 会顺带装上（Linux 有现成 wheel，不触发编译）。
-> `akshare` 限了 `>=1.18,<1.21`：1.20 起它批量改接口名（`futures_zh_minute_sina`→`futures_zh_min_sina`、`get_futures_daily`→`futures_daily`、`tool_trade_date_hist_sina`→`calendar_trade_date_hist_sina`），代码已做新旧名兼容，别让它跨大版本漂。
+> `akshare` 限了 `>=1.20.45,<1.21`：1.20 起它批量改接口名（`futures_zh_minute_sina`→`futures_zh_min_sina`、`get_futures_daily`→`futures_daily`、`tool_trade_date_hist_sina`→`calendar_trade_date_hist_sina`），代码已统一改用新名，**低于 1.20.45 会直接 AttributeError**。装完跑一次 `python scripts/check_akshare.py` 自检六个接口。
 
 **验证**（`pip` 装进的是当前激活的那个环境，别在 base 里装）：
 
@@ -267,7 +267,7 @@ sudo journalctl -u vnpy-trade-sim -f
 
 > 模拟盘连的是 SimNow 7x24 环境，`Restart=always` 下随时起、随时看；实盘如果不在交易时段会一直打「等待交易时段」，那是父进程在等开盘，不是 unit 配错。
 > 两个 unit 可以同时 `enable`，互不干扰：各自的 `WorkingDirectory` 决定读哪份 `.vntrader/` 和 `strategies/`，各自的 `CTP_MODE` 决定凭证来源和写库时的账户名。
-> 只跑模拟盘一台机器**不需要**做 §5.4 的凭证注入，也不需要 `real/` 目录；见 §5.6。
+> 只跑模拟盘一台机器**不需要**做 §5.4 的凭证注入，也不需要 `real/` 目录；见 §5.7。
 
 ### 5.4 实盘凭证注入（不落盘）
 
@@ -327,7 +327,24 @@ sudo journalctl -u vnpy-trade-real -f
 > 改了 `.vntrader/` 下的 `cta_strategy_setting.json` 或换了 `strategies/*.py`，**必须 `restart` 才生效**——进程只在启动时读一次；改 unit 文件则要先 `daemon-reload` 再 `restart`。
 > 日志长期不清会吃磁盘：`sudo journalctl --disk-usage` 看占用，`sudo journalctl --vacuum-time=7d` 清到只剩 7 天。
 
-### 5.6 只跑一个账户
+### 5.6 更新代码（git pull）
+
+仓库代码走 git，**策略文件走 scp**——`strategies/*.py` 不在仓库里。
+
+```bash
+cd ~/vnpy-domestic
+git pull
+sudo systemctl restart vnpy-trade-sim
+sudo journalctl -u vnpy-trade-sim -f
+```
+
+- 装的是 `pip install -e .`，`git pull` 后**不用重装**，`restart` 就生效；实盘把 `vnpy-trade-sim` 换成 `vnpy-trade-real`；
+- 同一次更新如果动了策略文件，还要 scp 到账户目录（模拟盘 `/home/ubuntu/simnow/strategies/`，实盘换 `real/`），否则跑的还是旧策略；
+- `git pull` 前先 `git status`：服务器上不该有本地改动，有就先 `git stash`，否则会 merge 冲突；
+- 回滚代码：`git log --oneline -5` 找到上一个版本，`git checkout <commit>` 再 `restart`；之后 `git switch main` 回主线（只回滚代码，不动三个库）；
+- `restart` 后别只看 `active (running)`，它只说明进程没死：`journalctl -f` 里确认没有 `Traceback`，再找「监控写库：/home/ubuntu/vnpy-data/monitor.db」和策略的「初始化结束」两行。
+
+### 5.7 只跑一个账户
 
 | 只跑实盘 | 只跑模拟盘 |
 |:--|:--|
@@ -462,6 +479,60 @@ sudo rm -f /etc/nginx/sites-enabled/default
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
+```bash
+# nginx 用 www-data 身份读 /home/ubuntu 下的 dist，家目录默认 750 → 首页 500
+sudo chmod 711 /home/ubuntu
+
+# 验证：换成 www-data 身份去 stat，能读出权限行就说明穿得过去
+sudo -u www-data stat -c '%A %U %n' /home/ubuntu/web-frontend/dist/index.html
+```
+
+> 家目录默认是 `drwxr-x---`，www-data 连“穿过”都做不到——`index.html` 自己 `664` 可读也没用。`711` 只给 others `--x`（能穿过、不能 `ls`），是最小放行，**改完立即生效，不用 reload nginx**。
+> 仍然 500 就用 `namei -l /home/ubuntu/web-frontend/dist/index.html` 逐层看哪一级缺 `x`/`r`：目录补 `chmod 755`，文件补 `chmod a+rX`。
+
+**请求进来怎么分流**（nginx 按 location 前缀做最长匹配，`/api/`、`/ws` 优先于 `/`）：
+
+| 请求 | 命中 | 去向 |
+|:--|:--|:--|
+| `/`、`/dashboard`、`/assets/index-xxx.js` | `location /` | `root` 目录里的文件；文件不存在就回 `index.html` |
+| `/api/time`、`/api/strategies` | `location /api/` | 反代到 `127.0.0.1:8000`，**URI 原样保留** |
+| `/ws` | `location /ws` | 反代并把 HTTP 升级成 WebSocket |
+
+**逐条解释**：
+
+| 指令 | 作用 | 写错的后果 |
+|:--|:--|:--|
+| `listen 80` | 监听端口 | 安全组没放行 80 时外网打不开 |
+| `server_name 你的域名或IP` | 按请求的 `Host` 头选 server 块，都没匹配上就用第一个兜底 | 多站点共存时请求串站 |
+| `root /home/ubuntu/web-frontend/dist` | 静态文件根目录，`$uri` 拼在它后面 | 路径错 → 404；权限不对 → 500（见上面的 `chmod 711`） |
+| `index index.html` | 请求目录时补的文件名 | 访问 `/` 变 403（不允许列目录） |
+| `try_files $uri $uri/ /index.html` | 依次试：同名文件 → 同名目录 → 兜底 `index.html` | 少了第三项，刷新 `/dashboard` 直接 404（服务器上没这个文件，路由在前端） |
+| `location /api/` + `proxy_pass` | 前缀 `/api/` 的请求转给后端 | 见下面“末尾斜杠”那条 |
+| `proxy_set_header Host $host` | 把用户访问的域名/IP 传给后端，而不是 `127.0.0.1:8000` | 后端生成的绝对链接（如 `/docs` 里的地址）指向错误 |
+| `proxy_set_header X-Real-IP` / `X-Forwarded-For` | 把真实客户端 IP 传过去 | 后端/nginx 日志里全是 `127.0.0.1`，排查来源抓瞎 |
+| `proxy_http_version 1.1` | WebSocket 需要 HTTP/1.1，默认 1.0 不支持 Upgrade | 握手失败，`/ws` 一直 400/426 |
+| `proxy_set_header Upgrade $http_upgrade` | 把客户端的升级意图转给后端 | 后端当普通 GET 处理，直接关连接 |
+| `proxy_set_header Connection "upgrade"` | 配合上一条声明 `Connection: upgrade` | 同上，握手不成功 |
+| `proxy_read_timeout 3600s` | 后端 60 分钟没数据才断 | 默认 60 秒，行情清淡时 `/ws` 每分钟被掐一次，表现为“数据不刷新” |
+
+**`proxy_pass` 末尾有没有 `/`，是 nginx 最经典的坑**：
+
+| 写法 | 请求 `/api/time` 到后端实际是 | 结果 |
+|:--|:--|:--|
+| `proxy_pass http://127.0.0.1:8000;` | `/api/time` | ✅ 本项目要这个 |
+| `proxy_pass http://127.0.0.1:8000/;` | `/time` | ❌ `/api/` 被替换成 `/`，后端全部 404 |
+
+**改完什么时候要动 nginx**：
+
+| 改了什么 | 要做什么 |
+|:--|:--|
+| `sites-available/web-monitor` 里的配置 | `sudo nginx -t && sudo systemctl reload nginx` |
+| 前端 `dist/` 里的文件 | 什么都不用做，刷新浏览器即可 |
+| 文件/目录权限 | 什么都不用做，权限即时生效 |
+| `nginx.conf`、新增站点 | 先 `sudo nginx -t`，通过再 `reload` |
+
+> `reload` 是热加载：新连接用新配置，旧连接处理完才退，不会瞬断；`restart` 会直接掐断所有连接，线上别用。
+
 ### 7.2 四个必做项（少一个就坏）
 
 | 项 | 不做的后果 |
@@ -469,7 +540,7 @@ sudo nginx -t && sudo systemctl reload nginx
 | `try_files ... /index.html` | 直接刷新 `/dashboard` 返回 404 |
 | `location /api/` 反代 | 前端所有请求 404 / 打不到后端 |
 | `/ws` 的 `Upgrade` + `Connection` + `http_version 1.1` | WebSocket 握手失败，页面数据永不刷新 |
-| `sudo chmod 711 /home/ubuntu` | nginx（www-data）进不了家目录，首页 500，error.log 报 `Permission denied` |
+| `sudo chmod 711 /home/ubuntu` | nginx（www-data）进不了家目录，首页 **500**；error.log 是 `stat() .../dist/index.html failed (13: Permission denied)`，紧跟一行 `rewrite or internal redirection cycle ... "/index.html"`（`try_files` 兜底也读不到） |
 
 > `proxy_pass` 末尾**不要加 `/`**，否则 `/api` 前缀会被剥掉。
 
@@ -535,6 +606,42 @@ sudo certbot --nginx -d monitor.example.com        # 自动改配置 + 续期
 
 > ⚠️ **不要同时开 nginx Basic Auth 和 `MONITOR_API_KEY`**：前端不会发 `X-API-Key`，开了之后只有 `/api/time`、`/docs`、`/openapi.json` 和 OPTIONS 预检能过，其余接口全 401，WS 也会以 1008 关闭。二者选一。
 
+### 7.4 状态码对照：先判断是谁的问题
+
+| 状态码 | 大概率是谁 | 怎么确认 |
+|:--|:--|:--|
+| **500** | nginx 自己：读不到文件或没权限 | `sudo tail -n 20 /var/log/nginx/error.log`，常见 `(13: Permission denied)` + `rewrite or internal redirection cycle` → 按 §7.1 的 `chmod 711` 修 |
+| **502** | 后端没起 / 端口不通 | `systemctl status web-backend`；`ss -lntp \| grep 8000`；`curl 127.0.0.1:8000/api/time` |
+| **504** | 后端在但卡住（库锁、慢查询） | `journalctl -u web-backend -n 50`，看是不是 `database is locked` |
+| **403** | 目录没有 `index.html`，又不允许列目录 | `ls /home/ubuntu/web-frontend/dist/index.html` |
+| **404**（刷新子页面） | 缺 `try_files` | 按 §7.1 补 |
+| **404**（接口全挂） | `proxy_pass` 末尾多了 `/`，或 `location` 没带尾斜杠 | 对照 §7.1 的坑表 |
+| **401** | Basic Auth 与 `MONITOR_API_KEY` 同时开，或密码错 | 见 §7.3 末尾 |
+
+一句话记法：**5xx 是服务端内部问题——500 找 nginx，502/504 找后端；4xx 是路径/鉴权没配对——404 找 `location`/`try_files`，401 找鉴权。**
+
+### 7.5 调试命令
+
+```bash
+sudo nginx -t                                  # 语法检查，改完配置先跑这个
+sudo nginx -T | sed -n '/web-monitor/,/^}/p'   # 打印“实际生效”的配置（include 已展开）
+sudo tail -f /var/log/nginx/error.log          # 运行时报错都在这
+sudo tail -f /var/log/nginx/access.log         # 每个请求的状态码/耗时
+curl -I http://127.0.0.1/                      # 本机走 80，验证静态文件
+curl -s http://127.0.0.1/api/time              # 验证 /api 反代（返回 JSON 即通）
+ss -lntp | grep -E ':80|:443|:8000'            # 谁在监听
+```
+
+验证 WebSocket 是否真能升级（看到 `101 Switching Protocols` 就 `Ctrl+C`，连接不会自己断）：
+
+```bash
+curl -i -N -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+     -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+     http://127.0.0.1/ws
+```
+
+> 排查顺序固定：`nginx -t`（语法）→ `curl 127.0.0.1`（本机 80）→ `curl 127.0.0.1:8000`（后端直连）→ 外网 IP。哪一步失败就停在哪一步，别一上来就怀疑安全组。
+
 ---
 
 ## 8. 端口与安全组
@@ -566,7 +673,7 @@ sudo certbot --nginx -d monitor.example.com        # 自动改配置 + 续期
 | 症状 | 原因 | 处理 |
 |:--|:--|:--|
 | 子进程反复崩溃，日志 `can not open CFlow file` | 账户目录名含中文 | 改纯 ASCII（`real` / `simnow`），同步改 unit 的 `WorkingDirectory` |
-| 网页 500，error.log `Permission denied` | `/home/ubuntu` 是 750 | `sudo chmod 711 /home/ubuntu` |
+| 网页 500，error.log `...(13: Permission denied)` + `rewrite or internal redirection cycle` | `/home/ubuntu` 是 750（`drwxr-x---`），www-data 穿不过去，`index.html` 自己可读也没用 | `namei -l /home/ubuntu/web-frontend/dist/index.html` 看哪一级缺 `x`；`sudo chmod 711 /home/ubuntu`（子目录 `chmod 755`、文件 `chmod a+rX`）。权限即时生效，不用 reload |
 | 页面能开、数据不刷新 | `/ws` 缺 `Upgrade` 头 | 按 7.1 补全，`nginx -t` 后 reload |
 | 刷新子页面 404 | 缺 `try_files` | 按 7.1 补 |
 | 面板全空 | ① 后端与交易进程指向不同的库；② 交易进程设了 `MONITOR_ENABLED=0`；③ 库在别处 | 两边都用 `MONITOR_DB_PATH=/home/ubuntu/vnpy-data/monitor.db`；查 unit 里有没有 `MONITOR_ENABLED=0`；对比后端启动横幅打印的库路径 |

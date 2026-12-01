@@ -58,14 +58,9 @@ class Datafeed(BaseDatafeed):
         import akshare as ak
         import pandas as pd
 
-        # 调用 akshare 获取1分钟数据（1.20.45 起旧名 futures_zh_minute_sina 改名为 futures_zh_min_sina）
-        minute_fn = getattr(ak, "futures_zh_min_sina", None) or getattr(
-            ak, "futures_zh_minute_sina", None)
-        if minute_fn is None:
-            output("当前 akshare 既无 futures_zh_min_sina 也无 futures_zh_minute_sina")
-            return []
+        # akshare >= 1.20.45 的新接口名（旧名 futures_zh_minute_sina 已被移除）
         try:
-            df = minute_fn(symbol=query_symbol, period="1m")
+            df = ak.futures_zh_min_sina(symbol=query_symbol, period="1m")
             if df is None or df.empty:
                 output(f"未获取到 {symbol} 的1分钟K线数据")
                 return []

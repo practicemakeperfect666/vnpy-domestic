@@ -21,8 +21,9 @@
 `rollover_core.build_product()` 是纯函数，输入只有「每个合约的日收盘 + 持仓量」，
 数据从 PG 来还是从 akshare 来都无所谓。akshare 正好能提供：
 
-    ak.get_futures_daily(start, end, market)   SHFE/CZCE/CFFEX/INE/GFEX，一次拿全部合约
-    ak.futures_zh_daily_sina(symbol)           DCE（get_futures_daily 的 DCE 接口当前挂），
+    ak.futures_daily(start, end, market)       SHFE/CZCE/CFFEX/INE/GFEX，一次拿全部合约
+                                               （akshare 1.20.31 起旧名 get_futures_daily）
+    ak.futures_zh_daily_sina(symbol)           DCE（futures_daily 的 DCE 接口当前挂），
                                                单合约全生命期日线，带 close/hold
 
 为什么是"增量追加"而不是"全量重算"
@@ -154,13 +155,10 @@ def variety_of_code(code: str) -> str:
 
 def fetch_exchange(market: str, start: date, end: date) -> dict[str, dict[date, core.DayClose]]:
     """一个交易所的全部合约日线。返回 {contract: {day: DayClose}}。"""
-    # akshare 1.20.31 起 get_futures_daily 改名为 futures_daily
-    daily_fn = getattr(ak, "futures_daily", None) or getattr(ak, "get_futures_daily", None)
-    if daily_fn is None:
-        return {}
+    # akshare >= 1.20.31 的新接口名（旧名 get_futures_daily 已被移除）
     df = _with_timeout(
-        lambda: daily_fn(start_date=start.strftime("%Y%m%d"),
-                         end_date=end.strftime("%Y%m%d"), market=market),
+        lambda: ak.futures_daily(start_date=start.strftime("%Y%m%d"),
+                                 end_date=end.strftime("%Y%m%d"), market=market),
         FETCH_TIMEOUT,
         f"futures_daily({market})",
     )

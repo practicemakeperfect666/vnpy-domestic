@@ -304,12 +304,8 @@ def _refresh_trading_days() -> None:
     try:
         import akshare as ak
 
-        # akshare 1.20.45 起 tool_trade_date_hist_sina 改名为 calendar_trade_date_hist_sina
-        cal_fn = getattr(ak, "calendar_trade_date_hist_sina", None) or getattr(
-            ak, "tool_trade_date_hist_sina", None)
-        if cal_fn is None:
-            raise RuntimeError("当前 akshare 无日历接口（新旧名都不存在）")
-        df = cal_fn()
+        # akshare >= 1.20.45 的新接口名（旧名 tool_trade_date_hist_sina 已被移除）
+        df = ak.calendar_trade_date_hist_sina()
         col = "trade_date" if "trade_date" in df.columns else df.columns[0]
         dates = []
         for value in df[col]:

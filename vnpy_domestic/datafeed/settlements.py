@@ -26,11 +26,8 @@ def fetch_settlement_akshare(market: str, day: str) -> list:
     """某交易所某日的 [(symbol, settle), ...]。akshare 延迟导入。"""
     import akshare as ak
 
-    # akshare 1.20.31 起 get_futures_daily 改名为 futures_daily
-    daily_fn = getattr(ak, "futures_daily", None) or getattr(ak, "get_futures_daily", None)
-    if daily_fn is None:
-        return []
-    df = daily_fn(
+    # akshare >= 1.20.31 的新接口名（旧名 get_futures_daily 已被移除）
+    df = ak.futures_daily(
         start_date=day.replace("-", ""),
         end_date=day.replace("-", ""),
         market=market,
