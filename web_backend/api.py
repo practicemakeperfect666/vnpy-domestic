@@ -43,7 +43,13 @@ from .db import (
     realtime_schema_version,
     schema_version,
 )
-from .realtime_view import account_position_row, account_row, position_row, strategy_row
+from .realtime_view import (
+    account_position_row,
+    account_row,
+    merge_entry_pnl,
+    position_row,
+    strategy_row,
+)
 from .klines import INTERVAL_MINUTES, aggregate
 
 router = APIRouter(prefix="/api")
@@ -332,9 +338,16 @@ def realtime_account_positions(
     if account:
         stmt = stmt.where(RtAccountPosition.account == account)
     rows = db.scalars(stmt).all()
-    return [
-        account_position_row(r) for r in rows if include_flat or r.volume > 0
+    out = [account_position_row(r) for r in rows if include_flat or r.volume > 0]
+
+    # 账户持仓补「逐笔」口径：CTP 只给账户总量，逐笔要按策略批次汇总
+    pos_stmt = select(RtPosition)
+    if account:
+        pos_stmt = pos_stmt.where(RtPosition.account == account)
+    strategy_rows = [
+        position_row(r) for r in db.scalars(pos_stmt).all() if r.volume > 0
     ]
+    return merge_entry_pnl(out, strategy_rows)
 
 
 @router.get("/realtime/positions")

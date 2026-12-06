@@ -24,6 +24,7 @@ from .db import RealtimeSessionLocal
 from .realtime_view import (
     account_position_row,
     account_row,
+    merge_entry_pnl,
     position_row,
     strategy_row,
     to_dict,
@@ -57,14 +58,19 @@ def build_snapshot() -> dict:
         ).all()
         systems = db.scalars(select(RtSystem).order_by(RtSystem.account)).all()
 
+    strategy_positions = [position_row(r) for r in positions if r.volume > 0]
+    # 账户持仓补逐笔口径（策略批次汇总），与 REST 同一套逻辑，避免两端口径打架
+    account_rows = merge_entry_pnl(
+        [account_position_row(r) for r in account_positions if r.volume > 0],
+        strategy_positions,
+    )
+
     return {
         "type": "snapshot",
         "data": {
             "accounts": [account_row(r) for r in accounts],
-            "positions": [
-                account_position_row(r) for r in account_positions if r.volume > 0
-            ],
-            "strategy_positions": [position_row(r) for r in positions if r.volume > 0],
+            "positions": account_rows,
+            "strategy_positions": strategy_positions,
             "strategies": [strategy_row(r) for r in strategies],
             "intraday_pnl": [
                 {

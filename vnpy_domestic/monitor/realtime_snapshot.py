@@ -129,7 +129,9 @@ def snapshot_realtime(host, now: str, today: str) -> None:
                 volume=volume,
                 yd_volume=yd_volume,
                 today_volume=max(volume - yd_volume, 0.0),
-                avg_price=float(pos.price),
+                # 3 位：CTP 的均价是 ΣPositionCost/(手数×乘数) 除出来的，
+                # double 会有 118.20999999999998 这种尾巴；国债 tick 0.005 也要 3 位
+                avg_price=round(float(pos.price), 3),
                 pnl=round(float(pos.pnl or 0), 2),
                 update_time=now,
             )
@@ -209,9 +211,9 @@ def snapshot_realtime(host, now: str, today: str) -> None:
                 volume=volume,
                 volume_today=stats["today"],
                 volume_yesterday=stats["yesterday"],
-                avg_price=round(avg_price, 2),
-                avg_price_today=round(stats["avg_today"], 2),
-                avg_price_yesterday=round(stats["avg_yesterday"], 2),
+                avg_price=round(avg_price, 3),
+                avg_price_today=round(stats["avg_today"], 3),
+                avg_price_yesterday=round(stats["avg_yesterday"], 3),
                 last_price=last_price,
                 size=size,
                 pnl_entry=pnl_entry,
