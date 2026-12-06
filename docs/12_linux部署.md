@@ -76,7 +76,7 @@ conda --version             # 有输出即装好
 
 > `-b` 不会自动配置 shell，必须手动跑一次 `conda init bash`，否则只有绝对路径能用。
 > systemd 不读 `~/.bashrc`、也没有 `conda activate` 这回事，所以 unit 里一律写 **python 的绝对路径**。
-> 已经装过 Anaconda/Miniconda 的机器（`which conda` 有输出）跳过本节，只确认前缀是不是 `/home/ubuntu/miniconda3`，不一致就按 §10 改 unit。
+> 已经装过 Anaconda/Miniconda 的机器（`which conda` 有输出）跳过本节，只确认前缀是不是 `/home/ubuntu/miniconda3`，不一致就按 §11 改 unit。
 
 ### 3.2 建环境、取代码、装依赖
 
@@ -148,11 +148,16 @@ npm install
 npm run build          # 产物在 web-frontend/dist
 ```
 
-**B：**
+**B：**（在你自己电脑上构建，不是服务器；日常发布见 §8.4）
 
 ```bash
-# 本地（Windows git-bash）
-cd /c/Users/<你>/Desktop/vnpy/web-frontend && npm run build
+# 先在本机 web-frontend 仓库根目录构建。
+# Windows PowerShell / Linux / macOS 都是 npm run build，只是仓库路径写法不同：
+#   Windows: cd C:\path\to\web-frontend
+#   Linux/macOS: cd ~/path/to/web-frontend
+cd <本机 web-frontend 仓库路径>
+npm run build
+
 ssh ubuntu@你的IP 'mkdir -p /home/ubuntu/web-frontend/dist'
 scp -r dist/* ubuntu@你的IP:/home/ubuntu/web-frontend/dist/
 ```
@@ -267,7 +272,7 @@ sudo journalctl -u vnpy-trade-sim -f
 
 > 模拟盘连的是 SimNow 7x24 环境，`Restart=always` 下随时起、随时看；实盘如果不在交易时段会一直打「等待交易时段」，那是父进程在等开盘，不是 unit 配错。
 > 两个 unit 可以同时 `enable`，互不干扰：各自的 `WorkingDirectory` 决定读哪份 `.vntrader/` 和 `strategies/`，各自的 `CTP_MODE` 决定凭证来源和写库时的账户名。
-> 只跑模拟盘一台机器**不需要**做 §5.4 的凭证注入，也不需要 `real/` 目录；见 §5.7。
+> 只跑模拟盘一台机器**不需要**做 §5.4 的凭证注入，也不需要 `real/` 目录；见 §5.6。
 
 ### 5.4 实盘凭证注入（不落盘）
 
@@ -327,24 +332,7 @@ sudo journalctl -u vnpy-trade-real -f
 > 改了 `.vntrader/` 下的 `cta_strategy_setting.json` 或换了 `strategies/*.py`，**必须 `restart` 才生效**——进程只在启动时读一次；改 unit 文件则要先 `daemon-reload` 再 `restart`。
 > 日志长期不清会吃磁盘：`sudo journalctl --disk-usage` 看占用，`sudo journalctl --vacuum-time=7d` 清到只剩 7 天。
 
-### 5.6 更新代码（git pull）
-
-仓库代码走 git，**策略文件走 scp**——`strategies/*.py` 不在仓库里。
-
-```bash
-cd ~/vnpy-domestic
-git pull
-sudo systemctl restart vnpy-trade-sim
-sudo journalctl -u vnpy-trade-sim -f
-```
-
-- 装的是 `pip install -e .`，`git pull` 后**不用重装**，`restart` 就生效；实盘把 `vnpy-trade-sim` 换成 `vnpy-trade-real`；
-- 同一次更新如果动了策略文件，还要 scp 到账户目录（模拟盘 `/home/ubuntu/simnow/strategies/`，实盘换 `real/`），否则跑的还是旧策略；
-- `git pull` 前先 `git status`：服务器上不该有本地改动，有就先 `git stash`，否则会 merge 冲突；
-- 回滚代码：`git log --oneline -5` 找到上一个版本，`git checkout <commit>` 再 `restart`；之后 `git switch main` 回主线（只回滚代码，不动三个库）；
-- `restart` 后别只看 `active (running)`，它只说明进程没死：`journalctl -f` 里确认没有 `Traceback`，再找「监控写库：/home/ubuntu/vnpy-data/monitor.db」和策略的「初始化结束」两行。
-
-### 5.7 只跑一个账户
+### 5.6 只跑一个账户
 
 | 只跑实盘 | 只跑模拟盘 |
 |:--|:--|
@@ -644,7 +632,225 @@ curl -i -N -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
 
 ---
 
-## 8. 端口与安全组
+## 8. 更新代码与前端发布（日常）
+
+> **一句话**：交易/后端是 Python，`git pull` + `restart` 就生效；前端是构建产物，**`dist/` 不在 git 里**，必须重新 `npm run build` 再传上去；交易进程只在**非交易时段**重启，夜盘直接 `systemctl restart` 不会优雅退出。
+
+一次更新可能涉及六样东西，先分清改的是哪一个，别把“前端更新”当成“拉个代码”：
+
+| 改了什么 | 位置 | 更新动作 | 要重启吗 |
+|:--|:--|:--|:--|
+| 交易核心 / 后端 Python | `~/vnpy-domestic` | `git pull` | `web-backend` + `vnpy-trade-sim`（择时） |
+| 前端 | `~/web-frontend/dist` | 本地 build + scp | 不用，刷新浏览器 |
+| 策略代码 | `~/simnow/strategies/` | scp（**不在 git 里**） | `vnpy-trade-sim` |
+| 账户配置 | `~/simnow/.vntrader/` | 本机改完传上去 | `vnpy-trade-sim` |
+| 依赖 | `pyproject.toml` | `pip install -e .` | 两个都重启 |
+| systemd unit / nginx | `/etc/systemd/system`、`/etc/nginx` | `daemon-reload` / `nginx -t && reload` | 对应服务 |
+
+> 只改 `web_backend/` 就只重启后端；只改 `vnpy_domestic/` 才需要动交易进程（且要择时）。不确定就把 `git show --stat HEAD` 的改动路径对一遍。
+
+### 8.1 发布前
+
+1. **对齐版本**：本地 `git log --oneline -1`，服务器 `git -C ~/vnpy-domestic log --oneline -1`，确认是同一个 commit。
+2. **服务器不能有本地改动**：`cd ~/vnpy-domestic && git status --short` 应无输出；有就先 `git stash`，或确认无用后 `git reset --hard origin/main`。
+3. **选时间**：只动后端/前端随时可以；要重启交易进程就按 §8.5 的时段来。
+4. **备份前端**（回滚用）：
+
+```bash
+cd ~/web-frontend
+[ -d dist ] && mv dist "dist.bak-$(date +%F-%H%M)"
+mkdir -p dist
+```
+
+> **后端和前端必须同版本一起发**：新 UI 会读新接口字段，旧后端 + 新前端会显示空列/`undefined`。顺序固定为**先后端、后前端**；交易进程可以晚一点按 §8.5 重启。
+
+### 8.2 拉代码
+
+```bash
+cd ~/vnpy-domestic
+
+git status --short          # 应无输出
+git pull --ff-only          # 分叉说明服务器被改过，先查清楚再 reset
+git log --oneline -3
+```
+
+装的是 `pip install -e .`，纯 Python 改动**不用重装**，新文件/改过的文件重启就生效。
+
+只有 `pyproject.toml` 的依赖变了才需要：
+
+```bash
+/home/ubuntu/miniconda3/envs/vnpy/bin/python -m pip install -e . \
+  -i https://mirrors.tencentyun.com/pypi/simple
+```
+
+> 不要用 root 拉代码：文件属主会变成 root，后面 scp、构建、`git pull` 都会踩权限。已经踩了就 `sudo chown -R ubuntu:ubuntu ~/vnpy-domestic`。
+
+### 8.3 重启后端
+
+> unit 的首次创建见 §6.2，日常启停与日志命令见 §6.3。
+
+```bash
+sudo systemctl restart web-backend
+sleep 2
+
+systemctl status web-backend -l --no-pager
+sudo journalctl -u web-backend -n 30 --no-pager
+
+curl -s http://127.0.0.1:8000/api/time; echo
+```
+
+启动横幅里要有 `monitor.db ready` / `realtime.db ready` / `market.db ready` 三行；缺哪一行就是那个库初始化失败（lifespan 里各自 `try/except`，进程照样活着，但对应接口会空）。
+
+> 后端启动时会 `init_db` / `init_realtime` / `init_market`，可能顺带补表结构。**交易进程和后端尽量用同一个 commit**：库结构比代码新时，旧代码可能拒绝启动或写库失败。
+
+### 8.4 发布前端
+
+`dist/` 在 `.gitignore` 里，**`git pull` 不会更新页面**——这是最常见的一次“发了但没生效”。首次部署（Node、nginx、权限）见 §4 与 §7。
+
+#### A. 服务器上 build（Linux，服务器装了 Node）
+
+```bash
+# 以下在服务器上执行
+cd ~/web-frontend
+git pull --ff-only
+npm install          # package.json 没变可跳过
+npm run build
+```
+
+#### B. 本机 build + 上传（服务器不装 Node）
+
+在**你自己的电脑**上执行，不是服务器。
+
+Linux / macOS / WSL：
+
+```bash
+cd ~/path/to/web-frontend        # 换成本机仓库路径
+npm run build
+
+# 先按 §8.1 第 4 条在服务器备份，再上传
+rsync -avz --delete dist/ ubuntu@<服务器IP>:/home/ubuntu/web-frontend/dist/
+```
+
+Windows PowerShell：
+
+```powershell
+cd C:\path\to\web-frontend       # 换成本机仓库路径
+npm run build
+
+# 先按 §8.1 第 4 条在服务器备份，再上传
+scp -r .\dist\* ubuntu@<服务器IP>:/home/ubuntu/web-frontend/dist/
+```
+
+> `rsync --delete` 会顺手删掉旧的 hash 文件；`scp` 不会，旧文件留着不影响访问，想清理再上服务器 `find dist/assets -type f -mtime +30 -delete`。
+
+#### 上传后检查
+
+```bash
+ls -l /home/ubuntu/web-frontend/dist/index.html
+curl -s http://127.0.0.1/ | grep -o 'assets/index-[^"]*\.js'
+```
+
+把输出和本地 `dist/index.html` 里的 `assets/index-xxx.js` 对一下，**hash 变了**才算真的换了。
+
+- nginx **不用 reload**：`dist/` 是静态文件，每次请求现读（见 §7.1 的表）；
+- 权限：`sudo chmod -R a+rX /home/ubuntu/web-frontend/dist`；首页 500 再按 §7.4 查 `namei -l`；
+- 浏览器 `Ctrl+Shift+R` 强刷一次：`index.html` 可能被缓存，带 hash 的 `assets/*` 不受影响。
+
+### 8.5 重启交易进程（择时）
+
+`vnpy-trade-sim` 是父进程，真正跑策略的是它拉起的子进程。**子进程只在启动时读一次代码和 `.vntrader` 配置**，所以必须重启才生效。实盘把 `vnpy-trade-sim` 换成 `vnpy-trade-real`、`simnow/` 换成 `real/`，流程完全一样。unit 见 §5.2 / §5.3，首次启动与日志命令见 §5.5。
+
+| 时段 | 子进程 | 怎么重启 |
+|:--|:--|:--|
+| 15:01–20:45、02:45–08:45 | 已自行退出 | `systemctl restart` 直接换父进程，最稳 |
+| 周末 / 节假日 | 已退出 | 同上 |
+| 08:45–15:01、20:45–次日 02:45 | 运行中 | **先飞书 `@机器人 停止`**，再 restart，最后 `@机器人 重启` |
+
+```bash
+# 空窗期
+sudo systemctl restart vnpy-trade-sim
+sleep 5
+systemctl status vnpy-trade-sim -l --no-pager
+sudo journalctl -u vnpy-trade-sim -n 100 --no-pager
+```
+
+> ⚠️ **日盘/夜盘不要直接 `systemctl restart vnpy-trade-sim`**。unit 是 `KillMode=mixed`，停止时只给**父进程**发 SIGTERM；而 `run_cta.py` 目前只捕获 `KeyboardInterrupt`、没有 SIGTERM handler。父进程会直接退出，**子进程收不到 `stop` 消息，不会执行「撤挂单 → 日报 → 落库」那段**；残留子进程最终由 systemd 在 `TimeoutStopSec=150` 后 SIGKILL。要盘中换代码，先飞书 stop。
+>
+> 彻底解决：在 `run_parent()` 里注册 SIGTERM handler，收到后给子进程发 `stop` 并 `join`；或改 unit 的 `KillMode` 并让子进程自己处理 SIGTERM。当前先按上面的流程绕开。
+
+飞书 stop 之后：
+
+```bash
+cd ~/vnpy-domestic && git pull --ff-only
+sudo systemctl restart vnpy-trade-sim
+```
+
+新父进程读到账户目录的 `.vntrader/.manual_stop`，**不会自动起子进程**，必须再发一次：
+
+```text
+@机器人 重启
+```
+
+> 策略文件 `strategies/*.py` 不在仓库里，如果这次也改了策略，先 scp 到 `~/simnow/strategies/`（实盘换 `real/`），再重启交易进程，否则跑的还是旧策略。
+
+重启后别只看 `active (running)`，日志里确认：
+
+```bash
+sudo journalctl -u vnpy-trade-sim --since "5 min ago" --no-pager \
+  | grep -E '监控写库|初始化结束|Traceback|CTP'
+```
+
+### 8.6 发布后验证
+
+```bash
+systemctl is-active vnpy-trade-sim web-backend nginx
+
+curl -s http://127.0.0.1:8000/api/time; echo
+curl -s http://127.0.0.1:8000/api/realtime/accounts | head -c 400; echo
+
+# 实时库是否还在更新（用 conda 的 python）
+/home/ubuntu/miniconda3/envs/vnpy/bin/python - <<'PY'
+import sqlite3
+c = sqlite3.connect('/home/ubuntu/vnpy-data/realtime.db')
+print(c.execute("select max(update_time) from rt_account").fetchone())
+PY
+```
+
+浏览器侧按 §10 的清单走：首页、`/dashboard` 刷新不 404、`/ws` 101、Console 无报错。
+
+### 8.7 回滚
+
+```bash
+# 代码
+cd ~/vnpy-domestic
+git log --oneline -5
+git checkout <上一个commit>
+sudo systemctl restart web-backend
+# 交易进程按 §8.5 的时机重启
+
+# 前端
+ssh ubuntu@<服务器IP> \
+  "rm -rf /home/ubuntu/web-frontend/dist && mv /home/ubuntu/web-frontend/dist.bak-<时间戳> /home/ubuntu/web-frontend/dist"
+```
+
+> 回滚只动代码和 `dist`，**不用动 `~/vnpy-data/` 三个库**。但反过来：如果新版本改过表结构，旧代码可能读不了新库——回滚时前端/后端/交易要回到**同一个 commit**。
+
+### 8.8 常见发布问题
+
+| 现象 | 原因 | 处理 |
+|:--|:--|:--|
+| 页面还是旧的 | 只 `git pull` 没 build/传 `dist`，或浏览器缓存 | 重新 build + scp，对比 `assets/index-*.js` hash，`Ctrl+Shift+R` |
+| 页面新了但列空/`undefined` | 后端没重启，旧接口没有新字段 | 先重启 `web-backend`，再刷前端 |
+| `/api` 全 404 | 后端没起，或 `proxy_pass` 末尾多了 `/` | §7.4 状态码表 |
+| 首页 500 | `dist` 权限/属主不对（root 上传过） | `chmod -R a+rX dist`，`namei -l` 查哪一级缺 `x` |
+| 交易进程还是旧逻辑 | 重启发生在空窗期，但子进程还没到下一次启动；或 restart 时子进程还在跑 | `systemctl show -p ActiveEnterTimestamp vnpy-trade-sim` 应晚于 `git log -1 --format=%cd`；按 §8.5 重来 |
+| 策略没更新 | `strategies/*.py` 不在 git | scp 到 `~/simnow/strategies/` 后重启 |
+| `ModuleNotFoundError` | 新依赖没装 | `pip install -e .` |
+| `can not open CFlow file` | 账户目录名含中文（改了 unit 的 cwd） | §11 第一条 |
+
+---
+
+## 9. 端口与安全组
 
 | 端口 | 绑定 | 安全组 |
 |:--|:--|:--|
@@ -656,7 +862,7 @@ curl -i -N -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
 
 ---
 
-## 9. 验证清单
+## 10. 验证清单
 
 1. `sudo systemctl status vnpy-trade-real` → active (running)，`journalctl -f` 有「等待交易时段/启动子进程」；
 2. `curl http://127.0.0.1:8000/api/time` → 返回 JSON；
@@ -668,7 +874,7 @@ curl -i -N -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
 
 ---
 
-## 10. 常见坑
+## 11. 常见坑
 
 | 症状 | 原因 | 处理 |
 |:--|:--|:--|
